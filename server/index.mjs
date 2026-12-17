@@ -1,0 +1,107 @@
+import pg from 'pg';
+import {randomBytes,createHash} from 'node:crypto';
+const {Pool}=pg;
+const pool=new Pool({connectionString:process.env.DATABASE_URL,max:5,connectionTimeoutMillis:10000,idleTimeoutMillis:30000});
+pool.on('error',()=>{});
+const roles=['admin','advisor','manager','leader','supervisor','technician','support','quality','washing'];
+const brands=['Audi','Volkswagen','Skoda','Other'];
+const cats=['electrical','mechanical','tires','recall','maintenance'];
+const sha=s=>createHash('sha256').update(s).digest('hex');
+const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
+const required=(x,n=200)=>typeof x==='string'&&x.trim().length>0&&x.length<=n;
+const allow=(u,...r)=>{if(!r.includes(u.role))fail(403,'FORBIDDEN')};
+const query=async(c,s,p=[])=> (await c.query(s,p)).rows;
+const publicFields='id,employee_no,name,role,brand,active,notifications,preferences';
+const allowedScope=(u)=>['manager','supervisor','quality','washing','support','leader'].includes(u.role);
+async function access(c,u,id,lock=false){
+ const [v]=await query(c,'SELECT * FROM vehicles WHERE id=$1'+(lock?' FOR UPDATE':''),[id]);
+ if(!v||v.status==='archived')fail(404,'NOT_FOUND');
+ if(u.role==='advisor'&&v.advisor_id!==u.id&&!(await query(c,"SELECT 1 FROM employees WHERE id=$1 AND role='manager'",[v.advisor_id])).length)fail(403,'FORBIDDEN');
+ if(u.role==='technician'&&!(await query(c,'SELECT 1 FROM assignments WHERE vehicle_id=$1 AND employee_id=$2',[id,u.id])).length)fail(403,'FORBIDDEN');
+ if(!allowedScope(u)&&!['advisor','technician'].includes(u.role))fail(403,'FORBIDDEN');
+ return v;
+}
+async function event(c,u,v,event,detail='',targets=[]){
+ await query(c,'INSERT INTO vehicle_events(vehicle_id,actor_id,event,detail) VALUES($1,$2,$3,$4)',[v.id,u.id,event,detail]);
+ await query(c,`INSERT INTO notifications(employee_id,vehicle_id,event,detail)
+ SELECT DISTINCT e.id,$1,$2,$3 FROM employees e WHERE e.active AND e.id<>$4 AND e.notifications
+ AND COALESCE((e.preferences->>$2)::boolean,true)
+ AND (e.id=$5 OR e.id=$6 OR e.role=ANY($7::text[]) OR e.id IN(SELECT employee_id FROM assignments WHERE vehicle_id=$1))`,[v.id,event,detail,u.id,v.advisor_id,v.leader_id,targets]);
+}
+async function tx(fn){const c=await pool.connect();try{await c.query('BEGIN');const out=await fn(c);await c.query('COMMIT');return out}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}
+const cors={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,PATCH,OPTIONS','Access-Control-Allow-Headers':'Content-Type,Authorization','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
+const respond=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{...cors,'Content-Type':'application/json;charset=utf-8'}});
+async function body(req){if(Number(req.headers.get('content-length')||0)>12_000_000)fail(413,'FILE_TOO_LARGE');const t=await req.text();if(t.length>12_000_000)fail(413,'FILE_TOO_LARGE');try{return JSON.parse(t)}catch{fail(400,'INVALID_INPUT')}}
+async function auth(req){const tok=req.headers.get('authorization')?.replace(/^Bearer /,'');if(!tok||tok.length!==64)fail(401,'UNAUTHORIZED');const [u]=await query(pool,`SELECT e.${publicFields.split(',').join(',e.')} FROM employees e JOIN sessions s ON e.id=s.employee_id WHERE s.token_hash=$1 AND s.expires_at>now() AND e.active`,[sha(tok)]);if(!u)fail(401,'UNAUTHORIZED');return u}
+async function login(req){const b=await body(req);if(!required(b.employee_no,32)||!/^\d{6,12}$/.test(b.pin||''))fail(400,'INVALID_LOGIN');const limitKey=sha('login:'+b.employee_no.toLowerCase());const result=await tx(async c=>{
+ const [lim]=await query(c,`INSERT INTO login_limits(key,attempts) VALUES($1,1) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN 1 ELSE login_limits.attempts+1 END,window_started=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN now() ELSE login_limits.window_started END RETURNING attempts`,[limitKey]);
+ if(lim.attempts>8)return {error:'TRY_LATER',status:429};
+ const [e]=await query(c,`SELECT ${publicFields},pin_hash,locked_until,(pin_hash=crypt($2,pin_hash)) AS valid FROM employees WHERE employee_no=$1 FOR UPDATE`,[b.employee_no,b.pin]);
+ if(!e||!e.active||!e.valid||e.locked_until&&new Date(e.locked_until)>new Date())return {error:'INVALID_LOGIN',status:401};
+ const token=randomBytes(32).toString('hex');await query(c,'INSERT INTO sessions(token_hash,employee_id) VALUES($1,$2)',[sha(token),e.id]);await query(c,'UPDATE login_limits SET attempts=0 WHERE key=$1',[limitKey]);delete e.pin_hash;delete e.valid;delete e.locked_until;return {token,user:e};
+ });if(result.error)fail(result.status,result.error);return result}
+async function listVehicles(u){
+ const filter=u.role==='advisor'?" AND (v.advisor_id=$1 OR EXISTS(SELECT 1 FROM employees e WHERE e.id=v.advisor_id AND e.role='manager'))":u.role==='technician'?' AND EXISTS(SELECT 1 FROM assignments a WHERE a.vehicle_id=v.id AND a.employee_id=$1)':'';
+ if(!allowedScope(u)&&!['advisor','technician'].includes(u.role))return [];
+ return query(pool,`SELECT v.*, (SELECT count(*)::int FROM work_items w WHERE w.vehicle_id=v.id) AS total_tasks,(SELECT count(*)::int FROM work_items w WHERE w.vehicle_id=v.id AND completed_at IS NOT NULL) AS done_tasks FROM vehicles v WHERE v.status<>'archived'${filter} ORDER BY v.updated_at DESC LIMIT 300`,filter?[u.id]:[]);
+}
+async function detail(u,id){const v=await access(pool,u,id);const work=await query(pool,'SELECT * FROM work_items WHERE vehicle_id=$1 ORDER BY id',[id]);const assignments=await query(pool,'SELECT a.*,e.name FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1',[id]);const findings=await query(pool,`SELECT f.*,e.name,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'mime',a.mime,'filename',a.filename)) FROM attachments a WHERE a.finding_id=f.id),'[]') attachments FROM findings f JOIN employees e ON e.id=f.author_id WHERE f.vehicle_id=$1 ORDER BY f.created_at DESC`,[id]);const timeline=['advisor','manager'].includes(u.role)?await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]):[];return {vehicle:v,work,assignments,findings,timeline}}
+async function createVehicle(u,b){allow(u,'advisor','manager');if(!/^SO\d{6}$/.test(b.order_number)||!Number.isInteger(Number(b.mileage))||Number(b.mileage)<0||!brands.includes(b.make)||!required(b.model,120)||!required(b.license,32)||!required(b.vin,32)||!Array.isArray(b.scope)||!b.scope.length||b.scope.length>100||b.scope.some(s=>!required(s,500)))fail(400,'INVALID_INPUT');
+ return tx(async c=>{const [v]=await query(c,'INSERT INTO vehicles(order_number,mileage,make,model,license,vin,waiting,advisor_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[b.order_number,Number(b.mileage),b.make,b.model.trim(),b.license.trim(),b.vin.trim(),!!b.waiting,u.id]);for(const s of b.scope)await query(c,'INSERT INTO work_items(vehicle_id,description) VALUES($1,$2)',[v.id,s.trim()]);await event(c,u,v,'received',v.order_number,['leader','supervisor','manager']);return v})}
+const transitions={
+ received:{handover:['leader','supervisor','manager','workshop']},
+ workshop:{assign:['leader','supervisor','manager','assigned']},
+ assigned:{start:['technician','in_progress']},
+ in_progress:{finish:['technician','leader_review']},
+ leader_review:{quality:['leader','supervisor','manager','quality'],rework:['leader','supervisor','manager','assigned']},
+ quality:{release:['quality','washing'],return:['quality','leader_review']},
+ washing:{washed:['washing','ready']},
+ ready:{deliver:['advisor','manager','delivered']}
+};
+async function changeVehicle(u,id,b){return tx(async c=>{const v=await access(c,u,id,true);const a=b.action;
+ if(a==='archive'){allow(u,'advisor','manager');await query(c,"UPDATE vehicles SET status='archived',updated_at=now() WHERE id=$1",[id]);await event(c,u,v,'archived','',['manager']);return {status:'archived'}}
+ if(a==='waiting'){allow(u,'advisor','manager');if(['delivered','archived','ready','washing'].includes(v.status))fail(409,'INVALID_STATE');await query(c,'UPDATE vehicles SET waiting=$2,updated_at=now() WHERE id=$1',[id,!!b.waiting]);await event(c,u,v,'waiting_changed',b.waiting?'on':'off',['leader','manager']);return {status:v.status}}
+ if(a==='assign'||a==='reassign'){
+ allow(u,'leader','supervisor','manager');if(!['workshop','assigned','in_progress','leader_review'].includes(v.status)||!Array.isArray(b.assignments)||!b.assignments.length||b.assignments.length>30)fail(400,'INVALID_INPUT');
+ for(const x of b.assignments){if(!cats.includes(x.category))fail(400,'INVALID_INPUT');const [e]=await query(c,"SELECT id FROM employees WHERE id=$1 AND role='technician' AND active",[x.employee_id]);if(!e)fail(400,'INVALID_TECHNICIAN');await query(c,'INSERT INTO assignments(vehicle_id,employee_id,category) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[id,x.employee_id,x.category]);}
+ if(Array.isArray(b.work_assignments))for(const x of b.work_assignments){if(!(await query(c,'SELECT 1 FROM assignments WHERE vehicle_id=$1 AND employee_id=$2',[id,x.employee_id])).length)fail(400,'INVALID_TECHNICIAN');await query(c,'UPDATE work_items SET assignee_id=$3 WHERE vehicle_id=$1 AND id=$2',[id,x.id,x.employee_id]);}
+ await query(c,'UPDATE vehicles SET leader_id=$2,categories=(SELECT array_agg(DISTINCT category) FROM assignments WHERE vehicle_id=$1),status=$3,updated_at=now() WHERE id=$1',[id,u.id,v.status==='workshop'?'assigned':v.status]);await event(c,u,{...v,leader_id:u.id},'assigned','',['manager']);return {status:'assigned'}
+ }
+ const tr=transitions[v.status]?.[a];if(!tr)fail(409,'INVALID_STATE');const next=tr.at(-1);allow(u,...tr.slice(0,-1));let result=next;
+ if(a==='start'){await query(c,'UPDATE assignments SET completed_at=NULL WHERE vehicle_id=$1 AND employee_id=$2',[id,u.id]);}
+ if(a==='finish'){
+ const incomplete=await query(c,'SELECT 1 FROM work_items WHERE vehicle_id=$1 AND completed_at IS NULL AND (assignee_id=$2 OR assignee_id IS NULL)',[id,u.id]);if(incomplete.length)fail(409,'COMPLETE_TASKS');
+ await query(c,'UPDATE assignments SET completed_at=now() WHERE vehicle_id=$1 AND employee_id=$2',[id,u.id]);
+ if((await query(c,'SELECT 1 FROM assignments WHERE vehicle_id=$1 AND completed_at IS NULL',[id])).length||(await query(c,'SELECT 1 FROM work_items WHERE vehicle_id=$1 AND completed_at IS NULL',[id])).length)result='in_progress';
+ }
+ if(a==='rework'){await query(c,'UPDATE assignments SET completed_at=NULL WHERE vehicle_id=$1',[id]);}
+ if(a==='release'&&v.waiting)result='ready';
+ await query(c,'UPDATE vehicles SET status=$2,updated_at=now() WHERE id=$1',[id,result]);await event(c,u,v,a,b.note?.slice(0,1000)||'',result==='quality'?['quality','manager']:result==='washing'?['washing','manager']:result==='ready'?['advisor','manager']:['leader','supervisor','manager']);return {status:result};
+ })}
+async function checkTask(u,id,b){allow(u,'technician');return tx(async c=>{const v=await access(c,u,id,true);if(!['assigned','in_progress'].includes(v.status))fail(409,'INVALID_STATE');const [w]=await query(c,'UPDATE work_items SET completed_at=CASE WHEN $3 THEN now() ELSE NULL END,completed_by=CASE WHEN $3 THEN $4::uuid ELSE NULL END WHERE vehicle_id=$1 AND id=$2 AND (assignee_id IS NULL OR assignee_id=$4) RETURNING *',[id,b.id,!!b.done,u.id]);if(!w)fail(404,'NOT_FOUND');await event(c,u,v,b.done?'task_done':'task_reopened',w.description,['leader','manager']);return w})}
+async function finding(u,id,b){allow(u,'technician','leader','supervisor','manager','quality','support');if(!['finding','support'].includes(b.kind)||typeof b.note!=='string'||b.note.length>4000||(!b.note.trim()&&!b.files?.length)||!Array.isArray(b.files)||b.files.length>4)fail(400,'INVALID_INPUT');return tx(async c=>{const v=await access(c,u,id,true);const [f]=await query(c,'INSERT INTO findings(vehicle_id,author_id,note,kind) VALUES($1,$2,$3,$4) RETURNING *',[id,u.id,b.note,b.kind]);for(const file of b.files){if(!required(file.name,128)||!/^image\/(jpeg|png|webp)$|^audio\/(webm|ogg|mpeg|mp4|wav)(;.*)?$/.test(file.mime)||!required(file.data,3_500_000)||!/^data:[^;]+(?:;[^;,]+)*;base64,[A-Za-z0-9+/=]+$/.test(file.data))fail(400,'INVALID_FILE');await query(c,'INSERT INTO attachments(finding_id,mime,filename,data) VALUES($1,$2,$3,$4)',[f.id,file.mime,file.name,file.data]);}await event(c,u,v,b.kind,b.note.slice(0,500),b.kind==='support'?['support','leader','manager']:['leader','manager']);return f})}
+async function route(req){
+ const url=new URL(req.url),path=url.pathname.replace(/\/$/,'')||'/', method=req.method;
+ if(method==='OPTIONS')return new Response(null,{status:204,headers:cors});
+ if(path==='/'||path==='/health'){await query(pool,'SELECT 1');return respond({ok:true})}
+ if(path==='/login'&&method==='POST')return respond(await login(req));
+ const u=await auth(req);
+ if(path==='/me')return respond(u);
+ if(path==='/logout'&&method==='POST'){await query(pool,'UPDATE sessions SET expires_at=now() WHERE token_hash=$1',[sha(req.headers.get('authorization').slice(7))]);return respond({ok:true})}
+ if(path==='/preferences'&&method==='PATCH'){const b=await body(req);const prefs=Object.fromEntries(Object.entries(b.preferences||{}).filter(([k,v])=>/^[a-z_]+$/.test(k)&&typeof v==='boolean'));await query(pool,'UPDATE employees SET notifications=$2,preferences=$3 WHERE id=$1',[u.id,!!b.notifications,JSON.stringify(prefs)]);return respond({ok:true})}
+ if(path==='/employees'&&method==='GET'){allow(u,'admin','leader','supervisor','manager');return respond(await query(pool,'SELECT '+publicFields+' FROM employees'+(u.role==='admin'?'':" WHERE role='technician' AND active")+' ORDER BY name'))}
+ if(path==='/employees'&&method==='POST'){allow(u,'admin');const b=await body(req);if(!required(b.employee_no,32)||!required(b.name,120)||!roles.includes(b.role)||!brands.includes(b.brand)||!/^\d{6,12}$/.test(b.pin||''))fail(400,'INVALID_INPUT');const [e]=await query(pool,'INSERT INTO employees(employee_no,name,role,brand,pin_hash) VALUES($1,$2,$3,$4,crypt($5,gen_salt(\'bf\',12))) RETURNING '+publicFields,[b.employee_no,b.name,b.role,b.brand,b.pin]);return respond(e,201)}
+ let m=path.match(/^\/employees\/([0-9a-f-]+)$/);if(m&&method==='PATCH'){allow(u,'admin');const b=await body(req);if(!/^\d{6,12}$/.test(b.pin||''))fail(400,'INVALID_INPUT');await tx(async c=>{await query(c,"UPDATE employees SET pin_hash=crypt($2,gen_salt('bf',12)),failed_attempts=0,locked_until=NULL WHERE id=$1",[m[1],b.pin]);await query(c,'UPDATE sessions SET expires_at=now() WHERE employee_id=$1',[m[1]]);await query(c,'UPDATE login_limits SET attempts=0 WHERE key=$1',[sha('login:'+((await query(c,'SELECT employee_no FROM employees WHERE id=$1',[m[1]]))[0]?.employee_no||'').toLowerCase())])});return respond({ok:true})}
+ if(path==='/vehicles'&&method==='GET')return respond(await listVehicles(u));
+ if(path==='/vehicles'&&method==='POST')return respond(await createVehicle(u,await body(req)),201);
+ m=path.match(/^\/vehicles\/([0-9a-f-]+)(?:\/(action|check|findings))?$/);
+ if(m){const [_,id,action]=m;if(method==='GET'&&!action)return respond(await detail(u,id));if(method==='POST'&&action==='action')return respond(await changeVehicle(u,id,await body(req)));if(method==='POST'&&action==='check')return respond(await checkTask(u,id,await body(req)));if(method==='POST'&&action==='findings')return respond(await finding(u,id,await body(req)))}
+ m=path.match(/^\/findings\/([0-9a-f-]+)\/accept$/);if(m&&method==='POST'){allow(u,'support');return respond(await tx(async c=>{const [f]=await query(c,"UPDATE findings SET status='accepted' WHERE id=$1 AND kind='support' AND status='open' RETURNING *",[m[1]]);if(!f)fail(404,'NOT_FOUND');const v=await access(c,u,f.vehicle_id,true);await event(c,u,v,'support_accepted','',['leader','manager']);return f}))}
+ m=path.match(/^\/attachments\/([0-9a-f-]+)$/);if(m&&method==='GET'){const [f]=await query(pool,'SELECT a.*,f.vehicle_id FROM attachments a JOIN findings f ON f.id=a.finding_id WHERE a.id=$1',[m[1]]);if(!f)fail(404,'NOT_FOUND');await access(pool,u,f.vehicle_id);return respond({data:f.data,mime:f.mime,filename:f.filename})}
+ if(path==='/notifications'&&method==='GET')return respond(await query(pool,'SELECT * FROM notifications WHERE employee_id=$1 ORDER BY created_at DESC LIMIT 200',[u.id]));
+ if(path==='/notifications/read'&&method==='POST'){await query(pool,'UPDATE notifications SET read_at=now() WHERE employee_id=$1 AND read_at IS NULL',[u.id]);return respond({ok:true})}
+ if(path==='/appointments'&&method==='GET')return respond(await query(pool,"SELECT day::text,brand,count FROM appointments WHERE day BETWEEN (now() AT TIME ZONE 'Asia/Amman')::date AND (now() AT TIME ZONE 'Asia/Amman')::date+1 ORDER BY day,brand"));
+ if(path==='/appointments'&&method==='POST'){allow(u,'manager','supervisor');const b=await body(req);if(!b.counts||brands.some(k=>!Number.isInteger(b.counts[k])||b.counts[k]<0||b.counts[k]>1000))fail(400,'INVALID_INPUT');await tx(async c=>{for(const k of brands)await query(c,"INSERT INTO appointments(day,brand,count,updated_by) VALUES((now() AT TIME ZONE 'Asia/Amman')::date+1,$1,$2,$3) ON CONFLICT(day,brand) DO UPDATE SET count=EXCLUDED.count,updated_by=EXCLUDED.updated_by,updated_at=now()",[k,b.counts[k],u.id]);await query(c,"INSERT INTO notifications(employee_id,event,detail) SELECT id,'appointments_published','' FROM employees WHERE active AND notifications AND id<>$1 AND COALESCE((preferences->>'appointments_published')::boolean,true)",[u.id])});return respond({ok:true})}
+ fail(404,'NOT_FOUND');
+}
+export default {async fetch(req){try{return await route(req)}catch(e){if(e.code==='23505')return respond({error:'DUPLICATE'},409);if(e.code==='22P02'||e.code==='23514')return respond({error:'INVALID_INPUT'},400);return respond({error:e.status?e.message:'SERVER_ERROR'},e.status||500)}}};
