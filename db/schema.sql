@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS employees (
 );
 CREATE TABLE IF NOT EXISTS sessions (
  token_hash text PRIMARY KEY, employee_id uuid NOT NULL REFERENCES employees(id),
- expires_at timestamptz NOT NULL DEFAULT now()+interval '12 hours'
+ expires_at timestamptz NOT NULL DEFAULT now()+interval '7 days'
 );
 CREATE TABLE IF NOT EXISTS login_limits (
  key text PRIMARY KEY, attempts integer NOT NULL DEFAULT 0, window_started timestamptz NOT NULL DEFAULT now()

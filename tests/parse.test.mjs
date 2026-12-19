@@ -3,3 +3,32 @@ import assert from 'node:assert/strict';
 // Vite's import.meta.env is not available in plain Node; parse input logic is exported from the module.
 test('schema contains operational entities and order validation',async()=>{const {readFile}=await import('node:fs/promises');const s=await readFile(new URL('../db/schema.sql',import.meta.url),'utf8');for(const t of ['employees','sessions','vehicles','assignments','work_items','findings','attachments','vehicle_events','notifications','appointments'])assert.match(s,new RegExp('CREATE TABLE IF NOT EXISTS '+t));assert.match(s,/SO\[0-9\]\{6\}/)});
 test('bilingual dictionary covers all English UI keys',async()=>{const {en,ar}=await import('../src/i18n.js');assert.deepEqual(Object.keys(en).filter(k=>!(k in ar)),[])});
+
+import {parseOrder,mergeOrder} from '../src/order-parser.js';
+test('multi-column service order extracts six fields and five work items',()=>{
+ const sample=`Service Order
+Order No. $0123456
+Make Model Description Mileage Service Advisor
+Audi Q72.0 51,139 Employee
+License No. VIN Initial Registration Sales Advisor
+11-1234 WAUZZZ4M9ND000001 16/04/23
+Engine Code Labor Type Engine No. Model Code
+No. Description Qty. UoM
+10000 Check brake pads -
+20000 Check fuel tank -
+30000 Check parking aid -
+40000 Winter campaign - Electrical -
+50000 Winter campaign - mechanical -
+Payment Terms Cash on delivery`;
+ const data=parseOrder(sample);assert.deepEqual(data,{order_number:'SO123456',make:'Audi',model:'Q7 2.0',mileage:'51139',license:'11-1234',vin:'WAUZZZ4M9ND000001',scope:['Check brake pads','Check fuel tank','Check parking aid','Winter campaign - Electrical','Winter campaign - mechanical']});
+});
+test('unknown fields remain blank and secondary pass preserves valid values',()=>{
+ const a=parseOrder('Order No. SO345678\nVIN: WVWZZZAAZAA123456');
+ assert.equal(a.make,'Volkswagen');assert.equal(a.mileage,'');assert.equal(a.model,'');
+ const b=parseOrder('Mileage: 12,500\nLicense No: 25-12345\nModel: Golf');
+ const v=mergeOrder(a,b);assert.equal(v.order_number,'SO345678');assert.equal(v.mileage,'12500');assert.equal(v.license,'25-12345');assert.equal(v.model,'Golf');
+});
+test('PIN and session policy is consistent across frontend and backend',async()=>{
+ const {readFile}=await import('node:fs/promises'); const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8'),ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
+ assert.match(server,/\\d\{4,12\}/);assert.doesNotMatch(server,/\\d\{6,12\}/);assert.match(ui,/minLength="4"/);assert.match(server,/interval '7 days'/);assert.match(ui,/saveSession\(d.token\)/);
+});
