@@ -30,5 +30,13 @@ test('unknown fields remain blank and secondary pass preserves valid values',()=
 });
 test('PIN and session policy is consistent across frontend and backend',async()=>{
  const {readFile}=await import('node:fs/promises'); const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8'),ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
- assert.match(server,/\\d\{4,12\}/);assert.doesNotMatch(server,/\\d\{6,12\}/);assert.match(ui,/minLength="4"/);assert.match(server,/interval '7 days'/);assert.match(ui,/saveSession\(d.token\)/);
+ assert.match(server,/\\d\{4,12\}/);assert.doesNotMatch(server,/\\d\{6,12\}/);assert.match(ui,/minLength="4"/);assert.match(server,/'infinity'::timestamptz/);assert.match(ui,/saveSession\(d.token\)/);
+});
+
+test('notification settings are scoped to admins and employee creation persists them',async()=>{
+ const {readFile}=await import('node:fs/promises');const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8'),ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
+ assert.match(server,/notificationTarget&&method==='PATCH'\)\{allow\(u,'admin'\)/);
+ assert.match(server,/path==='\/preferences'&&method==='PATCH'\)\{allow\(u,'admin'\)/);
+ assert.match(server,/pin_hash,notifications,preferences/);
+ assert.doesNotMatch(ui.slice(ui.indexOf('function Profile('),ui.indexOf('const defaults=')),/NotificationControls|<Toggle/);
 });

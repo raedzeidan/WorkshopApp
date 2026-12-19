@@ -11,6 +11,12 @@ const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const required=(x,n=200)=>typeof x==='string'&&x.trim().length>0&&x.length<=n;
 const allow=(u,...r)=>{if(!r.includes(u.role))fail(403,'FORBIDDEN')};
 const query=async(c,s,p=[])=> (await c.query(s,p)).rows;
+const notificationEvents=['received','handover','assigned','start','task_done','task_reopened','finding','support','support_accepted','finish','quality','return','rework','release','washed','deliver','waiting_changed','appointments_published','archived'];
+function notificationSettings(b,defaults=false){
+ if(defaults&&b.notifications===undefined&&b.preferences===undefined)return {notifications:true,preferences:{}};
+ if(typeof b.notifications!=='boolean'||!b.preferences||typeof b.preferences!=='object'||Array.isArray(b.preferences)||Object.entries(b.preferences).some(([k,v])=>!notificationEvents.includes(k)||typeof v!=='boolean'))fail(400,'INVALID_INPUT');
+ return {notifications:b.notifications,preferences:Object.fromEntries(notificationEvents.map(k=>[k,b.preferences[k]!==false]))};
+}
 const publicFields='id,employee_no,name,role,brand,active,notifications,preferences';
 const allowedScope=(u)=>['manager','supervisor','quality','washing','support','leader'].includes(u.role);
 async function access(c,u,id,lock=false){
@@ -38,7 +44,7 @@ async function login(req){const b=await body(req);if(!required(b.employee_no,32)
  if(lim.attempts>5)return {error:'TRY_LATER',status:429};
  const [e]=await query(c,`SELECT ${publicFields},pin_hash,locked_until,(pin_hash=crypt($2,pin_hash)) AS valid FROM employees WHERE employee_no=$1 FOR UPDATE`,[b.employee_no,b.pin]);
  if(!e||!e.active||!e.valid||e.locked_until&&new Date(e.locked_until)>new Date())return {error:'INVALID_LOGIN',status:401};
- const token=randomBytes(32).toString('hex');await query(c,"INSERT INTO sessions(token_hash,employee_id,expires_at) VALUES($1,$2,now()+interval '7 days')",[sha(token),e.id]);await query(c,'UPDATE login_limits SET attempts=0 WHERE key=$1',[limitKey]);delete e.pin_hash;delete e.valid;delete e.locked_until;return {token,user:e};
+ const token=randomBytes(32).toString('hex');await query(c,"INSERT INTO sessions(token_hash,employee_id,expires_at) VALUES($1,$2,'infinity'::timestamptz)",[sha(token),e.id]);await query(c,'UPDATE login_limits SET attempts=0 WHERE key=$1',[limitKey]);delete e.pin_hash;delete e.valid;delete e.locked_until;return {token,user:e};
  });if(result.error)fail(result.status,result.error);return result}
 async function listVehicles(u){
  const filter=u.role==='advisor'?" AND (v.advisor_id=$1 OR EXISTS(SELECT 1 FROM employees e WHERE e.id=v.advisor_id AND e.role='manager'))":u.role==='technician'?' AND EXISTS(SELECT 1 FROM assignments a WHERE a.vehicle_id=v.id AND a.employee_id=$1)':'';
@@ -88,9 +94,11 @@ async function route(req){
  const u=await auth(req);
  if(path==='/me')return respond(u);
  if(path==='/logout'&&method==='POST'){await query(pool,'UPDATE sessions SET expires_at=now() WHERE token_hash=$1',[sha(req.headers.get('authorization').slice(7))]);return respond({ok:true})}
- if(path==='/preferences'&&method==='PATCH'){const b=await body(req);const prefs=Object.fromEntries(Object.entries(b.preferences||{}).filter(([k,v])=>/^[a-z_]+$/.test(k)&&typeof v==='boolean'));await query(pool,'UPDATE employees SET notifications=$2,preferences=$3 WHERE id=$1',[u.id,!!b.notifications,JSON.stringify(prefs)]);return respond({ok:true})}
+ if(path==='/preferences'&&method==='PATCH'){allow(u,'admin');const settings=notificationSettings(await body(req));await query(pool,'UPDATE employees SET notifications=$2,preferences=$3 WHERE id=$1',[u.id,settings.notifications,JSON.stringify(settings.preferences)]);return respond({ok:true})}
+ const notificationTarget=path.match(/^\/employees\/([0-9a-f-]+)\/notifications$/);
+ if(notificationTarget&&method==='PATCH'){allow(u,'admin');const settings=notificationSettings(await body(req));const [employee]=await query(pool,'UPDATE employees SET notifications=$2,preferences=$3 WHERE id=$1 RETURNING '+publicFields,[notificationTarget[1],settings.notifications,JSON.stringify(settings.preferences)]);if(!employee)fail(404,'NOT_FOUND');return respond(employee)}
  if(path==='/employees'&&method==='GET'){allow(u,'admin','leader','supervisor','manager');return respond(await query(pool,'SELECT '+publicFields+' FROM employees'+(u.role==='admin'?'':" WHERE role='technician' AND active")+' ORDER BY name'))}
- if(path==='/employees'&&method==='POST'){allow(u,'admin');const b=await body(req);if(!required(b.employee_no,32)||!required(b.name,120)||!roles.includes(b.role)||!brands.includes(b.brand)||!/^\d{4,12}$/.test(b.pin||''))fail(400,'INVALID_INPUT');const [e]=await query(pool,'INSERT INTO employees(employee_no,name,role,brand,pin_hash) VALUES($1,$2,$3,$4,crypt($5,gen_salt(\'bf\',12))) RETURNING '+publicFields,[b.employee_no,b.name,b.role,b.brand,b.pin]);return respond(e,201)}
+ if(path==='/employees'&&method==='POST'){allow(u,'admin');const b=await body(req);if(!required(b.employee_no,32)||!required(b.name,120)||!roles.includes(b.role)||!brands.includes(b.brand)||!/^\d{4,12}$/.test(b.pin||''))fail(400,'INVALID_INPUT');const settings=notificationSettings(b,true);const [e]=await query(pool,'INSERT INTO employees(employee_no,name,role,brand,pin_hash,notifications,preferences) VALUES($1,$2,$3,$4,crypt($5,gen_salt(\'bf\',12)),$6,$7) RETURNING '+publicFields,[b.employee_no,b.name,b.role,b.brand,b.pin,settings.notifications,JSON.stringify(settings.preferences)]);return respond(e,201)}
  let m=path.match(/^\/employees\/([0-9a-f-]+)$/);if(m&&method==='PATCH'){allow(u,'admin');const b=await body(req);if(!/^\d{4,12}$/.test(b.pin||''))fail(400,'INVALID_INPUT');await tx(async c=>{await query(c,"UPDATE employees SET pin_hash=crypt($2,gen_salt('bf',12)),failed_attempts=0,locked_until=NULL WHERE id=$1",[m[1],b.pin]);await query(c,'UPDATE sessions SET expires_at=now() WHERE employee_id=$1',[m[1]]);await query(c,'UPDATE login_limits SET attempts=0 WHERE key=$1',[sha('login:'+((await query(c,'SELECT employee_no FROM employees WHERE id=$1',[m[1]]))[0]?.employee_no||'').toLowerCase())])});return respond({ok:true})}
  if(path==='/vehicles'&&method==='GET')return respond(await listVehicles(u));
  if(path==='/vehicles'&&method==='POST')return respond(await createVehicle(u,await body(req)),201);
