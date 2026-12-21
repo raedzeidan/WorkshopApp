@@ -30,9 +30,9 @@ async function access(c,u,id,lock=false){
 async function event(c,u,v,event,detail='',targets=[]){
  await query(c,'INSERT INTO vehicle_events(vehicle_id,actor_id,event,detail) VALUES($1,$2,$3,$4)',[v.id,u.id,event,detail]);
  await query(c,`INSERT INTO notifications(employee_id,vehicle_id,event,detail)
- SELECT DISTINCT e.id,$1,$2,$3 FROM employees e WHERE e.active AND e.id<>$4 AND e.notifications
- AND COALESCE((e.preferences->>$2)::boolean,true)
- AND (e.id=$5 OR e.id=$6 OR e.role=ANY($7::text[]) OR e.id IN(SELECT employee_id FROM assignments WHERE vehicle_id=$1))`,[v.id,event,detail,u.id,v.advisor_id,v.leader_id,targets]);
+ SELECT e.id,$1::uuid,$2::text,$3::text FROM employees e WHERE e.active AND e.id<>$4::uuid AND e.notifications
+ AND COALESCE((e.preferences->>($2::text))::boolean,true)
+ AND (e.id=$5::uuid OR e.id=$6::uuid OR e.role=ANY($7::text[]) OR e.id IN(SELECT employee_id FROM assignments WHERE vehicle_id=$1::uuid))`,[v.id,event,detail,u.id,v.advisor_id,v.leader_id,targets]);
 }
 async function tx(fn){const c=await pool.connect();try{await c.query('BEGIN');const out=await fn(c);await c.query('COMMIT');return out}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}
 const cors={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,PATCH,OPTIONS','Access-Control-Allow-Headers':'Content-Type,Authorization','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
@@ -112,4 +112,4 @@ async function route(req){
  if(path==='/appointments'&&method==='POST'){allow(u,'manager','supervisor');const b=await body(req);if(!b.counts||brands.some(k=>!Number.isInteger(b.counts[k])||b.counts[k]<0||b.counts[k]>1000))fail(400,'INVALID_INPUT');await tx(async c=>{for(const k of brands)await query(c,"INSERT INTO appointments(day,brand,count,updated_by) VALUES((now() AT TIME ZONE 'Asia/Amman')::date+1,$1,$2,$3) ON CONFLICT(day,brand) DO UPDATE SET count=EXCLUDED.count,updated_by=EXCLUDED.updated_by,updated_at=now()",[k,b.counts[k],u.id]);await query(c,"INSERT INTO notifications(employee_id,event,detail) SELECT id,'appointments_published','' FROM employees WHERE active AND notifications AND id<>$1 AND COALESCE((preferences->>'appointments_published')::boolean,true)",[u.id])});return respond({ok:true})}
  fail(404,'NOT_FOUND');
 }
-export default {async fetch(req){try{return await route(req)}catch(e){if(e.code==='23505')return respond({error:'DUPLICATE'},409);if(e.code==='22P02'||e.code==='23514')return respond({error:'INVALID_INPUT'},400);return respond({error:e.status?e.message:'SERVER_ERROR'},e.status||500)}}};
+export default {async fetch(req){try{return await route(req)}catch(e){if(e.code==='23505')return respond({error:'DUPLICATE'},409);if(e.code==='22P02'||e.code==='23514')return respond({error:'INVALID_INPUT'},400);if(!e.status)console.error('workshop_api_failure',{method:req.method,code:e.code||'unknown'});return respond({error:e.status?e.message:'SERVER_ERROR'},e.status||500)}}};

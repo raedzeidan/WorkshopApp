@@ -69,3 +69,10 @@ test('scope fallback identifies numbered rows when Description is unreadable',()
  const words=[w('No.',210,785,28),w('ee',438,785,90),w('Qty.',684,785,34),w('10000',210,829),w('Check',437,829,52),w('A/C',494,829,25),w('doesnt',526,829,54),w('cool',588,829,32),w('-~',640,829,12),w('Payment',129,876,70),w('Terms',206,876),w('noise',790,829)];
  assert.deepEqual(combineScopeRows(scopeRowsFromWords(words,1080,1440).rows),['Check A/C doesnt cool']);
 });
+
+test('notification INSERT explicitly types parameters shared by SELECT and UUID filters',async()=>{
+ const {readFile}=await import('node:fs/promises'); const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8');
+ assert.match(server,/SELECT e\.id,\$1::uuid,\$2::text,\$3::text/);
+ assert.match(server,/vehicle_id=\$1::uuid/);
+ assert.match(server,/e\.preferences->>\(\$2::text\)/);
+});
