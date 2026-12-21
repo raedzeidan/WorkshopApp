@@ -34,3 +34,5 @@ input,select,textarea{font-size:16px;min-width:0;max-width:100%}
 .appointment-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 @media(max-width:375px){.content{padding:12px 12px 20px}.header{padding-inline:12px}.brand-title{font-size:16px}h1{font-size:24px}.login-content{padding:16px 0}.login-emblem{width:52px;height:52px;margin-bottom:14px}.login-content p{margin-bottom:16px}.login-content form{gap:12px}.nav button{font-size:10px}.nav button svg{width:21px;height:21px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.panel,.overview-panel,.vehicle-card{padding:12px}.appointment{padding:10px}.appointment b{font-size:12px}.identity strong{font-size:22px}}
 @media(min-width:760px) and (display-mode:browser){.app{height:calc(100vh - 48px);height:calc(100dvh - 48px);min-height:0}}
+
+.scan-warning{display:block;color:#875000;margin-top:8px;line-height:1.5}.scan-field-review input,.scan-field-review select{border-color:#b77615!important;background:#fffaf0!important}

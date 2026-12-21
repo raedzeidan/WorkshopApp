@@ -1,9 +1,9 @@
 // Locate independently printed columns. Normalize vertical positions to the
 // slope of the table header before matching rows or cropping any field.
 const cx=w=>w.x+w.w/2, cy=w=>w.y+w.h/2;
-const near=(a,b,width)=>Math.abs(cy(a)-cy(b))<width*.045;
+const near=(a,b,width)=>Math.abs(cy(a)-cy(b))<width*.068;
 const numberWord=w=>/^[1-9Il][0-9Oo]?[0Oo]{4}$/.test(w.text);
-const qtyWord=w=>/^(?:qty\.?|ty\.?|uom|quantity)$/i.test(w.text);
+const qtyWord=w=>/^(?:qty\.?|ty\.?|iy\.?|uom|quantity)$/i.test(w.text);
 const noWord=w=>/^(?:no\.?|item|pos\.?)$/i.test(w.text);
 const rect=(left,top,right,bottom,width,height)=>({left:Math.max(0,left),top:Math.max(0,top),right:Math.min(width,right),bottom:Math.min(height,bottom)});
 export function cardGeometry(words,width,height){
@@ -35,18 +35,57 @@ export function cardGeometry(words,width,height){
   const description=rect(desc.x-width*.012,top,qty?Math.max(qty.x+Math.max(qty.w*.8,width*.027),desc.x+width*.19):desc.x+width*.42,bottom,width,height);
   table={slope,num,description,anchors,header:desc};break;
  }
- const slope=table?.slope??0,y=w=>cy(w)-slope*(cx(w)-width/2);
+ const slope=table?.slope??0;
+ const tableY=w=>cy(w)-slope*(cx(w)-width/2);
  const license=words.filter(w=>/^licen[cs]e$/i.test(w.text)).sort((a,b)=>b.confidence-a.confidence)[0];
- const vin=words.filter(w=>/^vin[:.]?$/i.test(w.text)&&(!license||w.x>license.x)&&(!license||Math.abs(y(w)-y(license))<width*.028))[0];
+ const vin=words.filter(w=>/^vin[:.]?$/i.test(w.text)&&(!license||w.x>license.x)&&(!license||Math.abs(tableY(w)-tableY(license))<width*.04))[0];
+ const localSlope=license&&vin&&cx(vin)-cx(license)>width*.07?(cy(vin)-cy(license))/(cx(vin)-cx(license)):slope;
+ const fieldSlope=Math.abs(localSlope)<.2&&Math.abs(localSlope-slope)<.09?localSlope:slope;
+ const y=w=>cy(w)-fieldSlope*(cx(w)-width/2);
+ // Layout fallback for badly recognized table headings. Use the known form's
+ // vehicle labels and a printed number/header, rather than guessing from text.
+ if(!table&&license&&vin){
+  const minY=y(license)+width*.065,maxY=y(license)+width*.36;
+  const no=words.filter(w=>noWord(w)&&w.x>license.x&&w.x<vin.x&&y(w)>minY&&y(w)<maxY).sort((a,b)=>y(a)-y(b))[0];
+  const d=words.filter(w=>/^description[.:]?$/i.test(w.text)&&w.x>vin.x&&y(w)>minY&&y(w)<maxY).sort((a,b)=>y(a)-y(b))[0];
+  const anchor=words.filter(w=>numberWord(w)&&w.x>license.x&&w.x<vin.x&&y(w)>minY&&y(w)<maxY).sort((a,b)=>y(a)-y(b))[0];
+  if((no||d)&& (anchor||no&&d)){
+   const nx=no?.x??anchor?.x??d.x-width*.18;
+   const dx=d?.x??vin.x+(vin.x-license.x)*.72;
+   const headerY=no?y(no):y(d);
+   const qty=words.filter(w=>qtyWord(w)&&w.x>dx+width*.12&&Math.abs(y(w)-headerY)<width*.025).sort((a,b)=>a.x-b.x)[0];
+   const top=headerY+width*.017;
+   const pay=words.filter(w=>/^(payment|payments|subtotal|[tf]erms[:.]?)$/i.test(w.text)&&w.x<dx&&y(w)>top).sort((a,b)=>y(a)-y(b))[0];
+   const right=qty?Math.max(qty.x+width*.033,dx+width*.22):dx+width*.29;
+   let bottom=pay?y(pay)-width*.014:0;
+   if(!bottom){
+    // Follow successive printed lines, stop at a large vertical gap. This
+    // excludes handwritten notes below the job table.
+    const spots=words.filter(w=>w.x>=dx-width*.03&&w.x<right&&y(w)>top&&y(w)<top+height*.25&&/[\p{L}]{2,}/u.test(w.text)).map(y).sort((a,b)=>a-b);
+    let last=anchor?y(anchor):top,found=false;
+    for(const p of spots){if(p<last-width*.018)continue;if(p-last>width*.038)break;last=Math.max(last,p);found=true}
+    if(found||anchor)bottom=last+width*.019;
+   }
+   if(bottom>top+width*.014&&bottom-top<height*.4){
+    const anchors=words.filter(w=>numberWord(w)&&Math.abs(w.x-nx)<width*.075&&y(w)>top&&y(w)<bottom);
+    table={slope:fieldSlope,num:rect(nx-width*.024,top,nx+width*.095,bottom,width,height),description:rect(dx-width*.035,top,right,bottom,width,height),anchors,header:d??{x:dx,y:headerY,w:width*.07,h:license.h,text:'Description'}};
+   }
+  }
+ }
+
  const field=(label,rightLabel,nextPattern,maxWidth)=>{
   if(!label)return null;
   const next=words.filter(w=>nextPattern.test(w.text)&&Math.abs(w.x-label.x)<width*.065&&y(w)>y(label)+label.h*.7&&y(w)<y(label)+width*.09).sort((a,b)=>y(a)-y(b))[0];
   return rect(label.x-width*.009,y(label)+label.h*.49,rightLabel?Math.min(rightLabel.x-width*.01,label.x+width*maxWidth):label.x+width*maxWidth,next?y(next)-next.h*.57:y(label)+Math.max(label.h*2.3,width*.028),width,height);
  };
- const plate=field(license,vin,/^engine$/i,.13);
+ let plate=field(license,vin,/^engine$/i,.13);
+ if(plate){
+  const printed=words.filter(w=>/^\d{1,3}[-–]\d{3,7}$/.test(w.text)&&w.x>=plate.left-width*.01&&w.x<plate.right&&y(w)>plate.top-width*.008&&y(w)<plate.bottom+width*.008).sort((a,b)=>a.x-b.x)[0];
+  if(printed)plate=rect(printed.x-width*.008,y(printed)-printed.h*.8,printed.x+printed.w+width*.008,y(printed)+printed.h*.8,width,height);
+ }
  const mileage=words.find(w=>/^initial$/i.test(w.text)&&vin&&w.x>vin.x&&Math.abs(y(w)-y(vin))<width*.028);
  const vinRect=field(vin,mileage,/^labor$/i,.24);
- return {table,plate,vin:vinRect,slope};
+ return {table,plate,vin:vinRect,slope:table?.slope??slope,fieldSlope};
 }
 export function columnScope(numberText,descriptionText,clean){
  const numbers=String(numberText||'').split(/\n/).map(s=>s.replace(/\s/g,'')).filter(Boolean);

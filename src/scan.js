@@ -1,6 +1,8 @@
 import {parseOrder,mergeOrder} from './order-parser.js';
 import {wordsFromTsv,scopeRowsFromWords,scopeRowsFromText,combineScopeRows,cleanScope} from './scope-parser.js';
 import {cardGeometry,columnScope,plateFromCrop} from './card-geometry.js';
+import {estimateTextAngle,rotatedBounds} from './deskew.js';
+import {selectReading} from './scan-quality.js';
 
 async function prep(file,enhance=false){
  const url=URL.createObjectURL(file);
@@ -17,6 +19,31 @@ async function prep(file,enhance=false){
   for(let i=0;i<d.length;i+=4){const v=Math.min(255,Math.max(0,((d[i]*.299+d[i+1]*.587+d[i+2]*.114)-low)*stretch));d[i]=d[i+1]=d[i+2]=v}
   ctx.putImageData(img,0,0);return c;
  }finally{URL.revokeObjectURL(url)}
+}
+function trimWhitePadding(source){
+ const scale=Math.min(1,850/Math.max(source.width,source.height));
+ const c=document.createElement('canvas');c.width=Math.round(source.width*scale);c.height=Math.round(source.height*scale);
+ const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(source,0,0,c.width,c.height);const rgba=ctx.getImageData(0,0,c.width,c.height).data;
+ const cols=new Uint32Array(c.width),rows=new Uint32Array(c.height);
+ for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){const i=(y*c.width+x)*4;if((rgba[i]*.299+rgba[i+1]*.587+rgba[i+2]*.114)<245){rows[y]++;cols[x]++}}
+ let l=0,r=c.width-1,t=0,b=c.height-1;while(l<r&&cols[l]<c.height*.025)l++;while(r>l&&cols[r]<c.height*.025)r--;while(t<b&&rows[t]<c.width*.025)t++;while(b>t&&rows[b]<c.width*.025)b--;
+ const pad=Math.min(c.width,c.height)*.025; l=Math.max(0,l-pad);r=Math.min(c.width,r+pad+1);t=Math.max(0,t-pad);b=Math.min(c.height,b+pad+1);
+ if(r-l<c.width*.45||b-t<c.height*.45||(r-l>c.width*.97&&b-t>c.height*.97))return source;
+ const x=Math.floor(l*source.width/c.width),y=Math.floor(t*source.height/c.height),w=Math.min(source.width-x,Math.ceil((r-l)*source.width/c.width)),h=Math.min(source.height-y,Math.ceil((b-t)*source.height/c.height));
+ const out=document.createElement('canvas');out.width=w;out.height=h;out.getContext('2d').drawImage(source,x,y,w,h,0,0,w,h);return out;
+}
+function straighten(source){
+ const scale=Math.min(1,900/Math.max(source.width,source.height));
+ const small=document.createElement('canvas');small.width=Math.round(source.width*scale);small.height=Math.round(source.height*scale);
+ const ctx=small.getContext('2d',{willReadFrequently:true});ctx.drawImage(source,0,0,small.width,small.height);
+ const data=ctx.getImageData(0,0,small.width,small.height).data,gray=new Uint8Array(small.width*small.height);
+ for(let i=0;i<gray.length;i++)gray[i]=Math.round(data[4*i]*.299+data[4*i+1]*.587+data[4*i+2]*.114);
+ const estimate=estimateTextAngle(gray,small.width,small.height);
+ if(!estimate.reliable||Math.abs(estimate.angle)<.6)return {canvas:source,...estimate};
+ const b=rotatedBounds(source.width,source.height,-estimate.angle);
+ const c=document.createElement('canvas');c.width=b.width;c.height=b.height;
+ const out=c.getContext('2d');out.fillStyle='white';out.fillRect(0,0,c.width,c.height);out.translate(c.width/2,c.height/2);out.rotate(b.r);out.imageSmoothingQuality='high';out.drawImage(source,-source.width/2,-source.height/2);
+ return {canvas:trimWhitePadding(c),...estimate};
 }
 function isolateDarkPrint(source){
  const c=document.createElement('canvas');c.width=source.width;c.height=source.height;
@@ -41,60 +68,82 @@ function cropAligned(canvas,box,slope){
 }
 export async function scanJobCard(file){
  const {createWorker,PSM}=await import('tesseract.js');
- const canvas=await prep(file);const worker=await createWorker('eng');
- const read=async(image,mode)=>{
+ const original=await prep(file),corrected=straighten(original),canvas=corrected.canvas;const worker=await createWorker('eng');
+ const read=async(image,mode,base)=>{
   await worker.setParameters({tessedit_pageseg_mode:mode,preserve_interword_spaces:'1',tessedit_char_whitelist:''});
   const {data}=await worker.recognize(image,{}, {text:true,tsv:true});
   const words=wordsFromTsv(data.tsv);
   const geometry=cardGeometry(words,image.width,image.height);
   const aligned=words.map(w=>({...w,y:w.y-geometry.slope*(w.x+w.w/2-image.width/2)}));
   const {rows,table}=scopeRowsFromWords(aligned,image.width,image.height);
-  return {output:parseOrder(data.text),textRows:scopeRowsFromText(data.text),rows,table,image,geometry,mode};
+  return {output:parseOrder(data.text),textRows:scopeRowsFromText(data.text),rows,table,image,geometry,mode,base,confidence:data.confidence};
  };
  try{
   let output={order_number:'',vin:'',make:'',model:'',license:'',mileage:'',scope:[]},passes=[];
-  const add=async(image,mode)=>{try{const pass=await read(image,mode);passes.push(pass);output=mergeOrder(output,pass.output);return pass}catch{return null}};
+  const add=async(image,mode,base=image)=>{try{const pass=await read(image,mode,base);passes.push(pass);output=mergeOrder(output,pass.output);return pass}catch{return null}};
   const fieldsComplete=()=>['order_number','vin','license','make','model','mileage'].every(k=>output[k]);
-  const scopeComplete=()=>passes.some(p=>p.table?.anchors.length&&p.rows.size===p.table.anchors.length);
-  // Suppress faint reverse-side printing and ruled-paper artifacts first.
-  await add(isolateDarkPrint(canvas),PSM.SINGLE_BLOCK);
-  // A raw image pass preserves information lost by thresholding.
-  if(!scopeComplete()||!fieldsComplete())await add(canvas,PSM.SINGLE_BLOCK);
-  if(!scopeComplete()||!fieldsComplete())await add(canvas,PSM.AUTO);
-  if(!scopeComplete()||!fieldsComplete())await add(await prep(file,true),PSM.SPARSE_TEXT);
-  if(!passes.length)throw new Error('OCR failed');
-  // Full-page text can confuse neighboring rows on tilted photographs.
-  // Always get an independent layout pass on the original photo.
+  const layoutComplete=()=>passes.some(p=>p.geometry.table&&p.geometry.plate&&p.geometry.vin);
+  // Read the corrected photograph and an independent contrast/layout pass.
   await add(canvas,PSM.SPARSE_TEXT);
-  const layouts=passes.filter(p=>p.image.width===canvas.width&&p.image.height===canvas.height&&p.geometry.table).sort((a,b)=>Number(b.image===canvas)-Number(a.image===canvas)||Number(b.mode===PSM.SPARSE_TEXT)-Number(a.mode===PSM.SPARSE_TEXT)||b.geometry.table.anchors.length-a.geometry.table.anchors.length);
-  const readCrop=async(box,slope,mode,whitelist='')=>{
-   const image=cropAligned(canvas,box,slope);if(!image)return '';
+  await add(isolateDarkPrint(canvas),PSM.SINGLE_BLOCK,canvas);
+  if(!fieldsComplete()||!layoutComplete())await add(canvas,PSM.AUTO);
+  // Preserve the original view as a fallback for perspective distortion or
+  // details that were blurred slightly by rotation.
+  if(original!==canvas)await add(original,PSM.SPARSE_TEXT);
+  if(!fieldsComplete()||!layoutComplete())await add(original,PSM.SINGLE_BLOCK);
+  if(!passes.length)throw new Error('OCR failed');
+  const layouts=passes.filter(p=>p.geometry.table).sort((a,b)=>Number(b.image===canvas)-Number(a.image===canvas)||Number(b.image===b.base)-Number(a.image===a.base)||b.geometry.table.anchors.length-a.geometry.table.anchors.length);
+  const readCrop=async(p,box,slope,mode,whitelist='',enhance=false)=>{
+   let image=cropAligned(p.base,box,slope);if(!image)return {text:'',confidence:0};
+   if(enhance)image=isolateDarkPrint(image);
    try{await worker.setParameters({tessedit_pageseg_mode:mode,preserve_interword_spaces:'0',tessedit_char_whitelist:whitelist});
-    return (await worker.recognize(image,{}, {text:true})).data.text;
-   }catch{return ''}
+    const {data}=await worker.recognize(image,{}, {text:true});return {text:data.text,confidence:data.confidence};
+   }catch{return {text:'',confidence:0}}
   };
-  let exactScope=null;
-  for(const source of layouts.slice(0,2)){
+  const scopeReads=[];
+  for(const source of layouts.slice(0,3)){
    const t=source.geometry.table;
-   const numbers=await readCrop(t.num,t.slope,PSM.SINGLE_BLOCK,'0123456789');
-   const descriptions=await readCrop(t.description,t.slope,PSM.SINGLE_BLOCK);
-   exactScope=columnScope(numbers,descriptions,cleanScope);
-   if(exactScope)break;
+   const numbers=await readCrop(source,t.num,t.slope,PSM.SINGLE_BLOCK,'0123456789');
+   const descriptions=await readCrop(source,t.description,t.slope,PSM.SINGLE_BLOCK);
+   const value=columnScope(numbers.text,descriptions.text,cleanScope);
+   if(value)scopeReads.push({value,confidence:Math.min(numbers.confidence,descriptions.confidence),targeted:true});
+   if(scopeReads.length&&scopeReads[0].confidence>=89&&t.anchors.length===scopeReads[0].value.length&&Math.abs(corrected.angle)<5)break;
   }
-  const fieldLayouts=passes.filter(p=>p.image===canvas).sort((a,b)=>Number(b.mode===PSM.SPARSE_TEXT)-Number(a.mode===PSM.SPARSE_TEXT)||Number(!!b.geometry.table)-Number(!!a.geometry.table));
-  for(const p of fieldLayouts){
-   if(!p.geometry.plate)continue;
-   const plate=plateFromCrop(await readCrop(p.geometry.plate,p.geometry.slope,PSM.SINGLE_LINE,'0123456789-'));
-   if(plate){output.license=plate;break}
+  const review=new Set();
+  if(scopeReads.length){
+   const picked=selectReading(scopeReads);output.scope=picked.value;if(picked.review)review.add('scope');
+  }else{
+   const candidates=passes.map(p=>p.rows.size?p.rows:p.textRows).filter(r=>r.size);
+   output.scope=combineScopeRows(...candidates);review.add('scope');
   }
-  for(const p of fieldLayouts){
-   if(!p.geometry.vin)continue;
-   const vin=(await readCrop(p.geometry.vin,p.geometry.slope,PSM.SINGLE_LINE,'ABCDEFGHJKLMNPRSTUVWXYZ0123456789')).replace(/\s/g,'');
-   if(/^[A-HJ-NPR-Z0-9]{17}$/.test(vin)){output.vin=vin;break}
+  const fieldLayouts=passes.filter(p=>p.geometry.plate||p.geometry.vin).sort((a,b)=>Number(b.image===canvas)-Number(a.image===canvas)||Number(b.image===b.base)-Number(a.image===a.base)||Number(!!b.geometry.table)-Number(!!a.geometry.table));
+  for(const [key,whitelist,parse] of [
+   ['license','0123456789-',plateFromCrop],
+   ['vin','ABCDEFGHJKLMNPRSTUVWXYZ0123456789',text=>{const v=text.replace(/\s/g,'');return /^[A-HJ-NPR-Z0-9]{17}$/.test(v)?v:''}]
+  ]){
+   const reads=passes.filter(p=>p.output[key]).map(p=>({value:p.output[key],confidence:Math.min(79,p.confidence||0)}));
+   let first=null;
+   for(const p of fieldLayouts.slice(0,3)){
+    const box=p.geometry[key==='license'?'plate':'vin'];if(!box)continue;
+    const r=await readCrop(p,box,p.geometry.fieldSlope??p.geometry.slope,PSM.SINGLE_LINE,whitelist);
+    let value=parse(r.text),confidence=r.confidence;
+    if(!value){const second=await readCrop(p,box,p.geometry.fieldSlope??p.geometry.slope,PSM.SINGLE_WORD,whitelist,true);value=parse(second.text);confidence=second.confidence;}
+    if(!value)continue;
+    reads.push({value,confidence,targeted:true});first??={p,box,value};
+    if(reads.filter(c=>c.targeted&&c.value===value).length>=2)break;
+    // On a clean agreeing read there is no need for another targeted pass.
+    if(confidence>=92&&reads.every(c=>c.value===value))break;
+   }
+   if(first&&reads.filter(c=>c.targeted&&c.value===first.value).length<2&&reads.some(c=>c.value!==first.value)){
+    const r=await readCrop(first.p,first.box,first.p.geometry.fieldSlope??first.p.geometry.slope,PSM.SINGLE_LINE,whitelist,true);
+    const value=parse(r.text);if(value)reads.push({value,confidence:r.confidence,targeted:true});
+   }
+   const picked=selectReading(reads);output[key]=picked.value||'';if(picked.review||!reads.some(r=>r.targeted))review.add(key);
   }
-  // Choose one coherent pass rather than appending phantom rows from other passes.
-  const candidates=passes.map(p=>p.rows.size?p.rows:p.textRows).filter(r=>r.size);
-  output.scope=exactScope??combineScopeRows(...candidates);
-  return output;
+  for(const key of ['order_number','mileage','make','model']){
+   const readings=passes.filter(p=>p.output[key]).map(p=>({value:p.output[key],confidence:p.confidence||0}));
+   const picked=selectReading(readings);output[key]=picked.value||'';if(picked.review)review.add(key);
+  }
+  return {...output,reviewFields:[...review]};
  }finally{await worker.terminate()}
 }

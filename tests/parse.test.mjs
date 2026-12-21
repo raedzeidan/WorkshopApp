@@ -113,3 +113,29 @@ test('slanted job card uses independent columns and keeps precisely the printed 
 test('alternate OCR passes are never combined into extra work items',()=>{
  assert.deepEqual(combineScopeRows(new Map([[10000,'Inspection service'],[20000,'Check noise']]),new Map([[40000,'Inspection service']])),['Inspection service','Check noise']);
 });
+
+import {estimateTextAngle,rotatedBounds} from '../src/deskew.js';
+import {selectReading} from '../src/scan-quality.js';
+test('text-baseline detector deskews tilted synthetic document without cropping the page',()=>{
+ const width=560,height=780;
+ for(const angle of [-18,-10,0,10,18]){
+  const pixels=new Uint8Array(width*height).fill(234),slope=Math.tan(angle*Math.PI/180);
+  for(let row=150;row<620;row+=25)for(let x=65;x<width-65;x++)if(x%15<9){
+   const y=Math.round(row+slope*(x-width/2));
+   for(let dy=0;dy<6;dy++)pixels[(y+dy)*width+x]=40;
+  }
+  const result=estimateTextAngle(pixels,width,height);
+  assert.ok(result.reliable);
+  assert.ok(Math.abs(result.angle-angle)<.7,JSON.stringify(result));
+  const bounds=rotatedBounds(width,height,-angle);
+  assert.ok(bounds.width>=width&&bounds.height>=height);
+ }
+ assert.equal(estimateTextAngle(new Uint8Array(width*height).fill(235),width,height).reliable,false);
+});
+test('conflicting valid OCR values are flagged; matching targeted reads outweigh noisy page text',()=>{
+ const readings=[{value:'44-1234',confidence:75},{value:'11-1234',confidence:88,targeted:true}];
+ assert.deepEqual(selectReading(readings),{value:'11-1234',review:true});
+ assert.deepEqual(selectReading([...readings,{value:'11-1234',confidence:91,targeted:true}]),{value:'11-1234',review:false});
+ assert.equal(selectReading([{value:'11-1234',confidence:44,targeted:true}]).review,true);
+ assert.equal(selectReading([]).review,true);
+});

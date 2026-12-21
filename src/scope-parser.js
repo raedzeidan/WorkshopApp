@@ -4,8 +4,8 @@ export const cleanScope=s=>normalize(s).trim()
  .replace(/^['"‘’|]+\s*/,'')
  // Printed task terminators and OCR noise, never a legitimate internal hyphen.
  .replace(/(?:[=~|]{2,}|[=~]\s*[=~|]).*$/,'')
- .replace(/\s*[-~|=_"'‘’“”`]+\s*$/,'')
- .replace(/\s*[-~|=_"'‘’“”`]+\s*$/,'')
+ .replace(/\s*[-~|=_"'‘’“”«»`]+\s*$/,'')
+ .replace(/\s*[-~|=_"'‘’“”«»`]+\s*$/,'')
  .replace(/\s+/g,' ').trim();
 const clean=cleanScope;
 const rowNo=s=>{const n=normalize(s).replace(/[Oo]/g,'0').replace(/[Il|]/g,'1').replace(/\s/g,'');return /^[1-9]\d?0000$/.test(n)?Number(n):null};
