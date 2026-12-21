@@ -1,6 +1,13 @@
 // The job table has its own Description column, separate from Model Description.
 const normalize=s=>String(s||'').replace(/[٠-٩]/g,c=>String(c.charCodeAt(0)-1632)).replace(/[۰-۹]/g,c=>String(c.charCodeAt(0)-1776)).replace(/[–—−]/g,'-');
-const clean=s=>normalize(s).trim().replace(/^['"‘’|]+\s*/,'').replace(/\s*[-|]+\s*$/,'').replace(/\s+/g,' ').trim();
+export const cleanScope=s=>normalize(s).trim()
+ .replace(/^['"‘’|]+\s*/,'')
+ // Printed task terminators and OCR noise, never a legitimate internal hyphen.
+ .replace(/(?:[=~|]{2,}|[=~]\s*[=~|]).*$/,'')
+ .replace(/\s*[-~|=_"'‘’“”`]+\s*$/,'')
+ .replace(/\s*[-~|=_"'‘’“”`]+\s*$/,'')
+ .replace(/\s+/g,' ').trim();
+const clean=cleanScope;
 const rowNo=s=>{const n=normalize(s).replace(/[Oo]/g,'0').replace(/[Il|]/g,'1').replace(/\s/g,'');return /^[1-9]\d?0000$/.test(n)?Number(n):null};
 const footer=s=>/\b(?:payment\s*terms|payments\s*to|total\s*amount|recall\s*checked|sub\s*total)\b/i.test(s);
 const descriptionHeader=s=>/\bdescription\b/i.test(s)&&! /\bmodel\s+description\b/i.test(s)&&/^\s*(?:(?:no\.?|item|pos\.?)\s+)?description(?:\s+(?:qty\.?|uom|unit|quantity|amount|price|no\.?))*\s*$/i.test(s.replace(/\s+/g,' ').trim());
@@ -43,8 +50,22 @@ export function locateScopeTable(words,width,height){
   const active=anchors.filter(w=>middle(w)<bottom);
   if(!active.length&&!number&&!qty)continue;
   const left=Math.max(0,Math.floor((number?.x??active[0]?.x??d.x-width*.16)-width*.035));
-  const right=Math.min(width,Math.ceil(Math.max(d.x+d.w*3.5,(qty?.x??d.x+width*.25)+width*.24)));
+  const right=Math.min(width,Math.ceil(qty?Math.max(d.x+d.w,qty.x+qty.w*.7):d.x+width*.44));
   return {header:d,number,qty,anchors:active,top:Math.max(0,Math.floor(d.y-d.h*.3)),left,right,bottom};
+ }
+ // Fallback for the same form when the Description header is obscured:
+ // require No. and Qty. on the same row and a numbered work item underneath.
+ for(const number of words.filter(w=>/^(?:no\.|item|pos\.?)$/i.test(w.text)).sort((a,b)=>b.y-a.y)){
+  const qty=words.find(w=>/^(?:qty\.?|quantity)$/i.test(w.text)&&w.x>number.x+width*.16&&sameLine(w,number));
+  if(!qty)continue;
+  const pay=words.filter(w=>w.y>number.y+number.h&&/^(?:payment|payments|subtotal)$/i.test(w.text)).sort((a,b)=>a.y-b.y)[0];
+  const bottom=pay?pay.y-2:height;
+  const anchors=words.filter(w=>rowNo(w.text)&&w.y>number.y+number.h*.5&&middle(w)<bottom&&Math.abs(w.x-number.x)<width*.09).sort((a,b)=>middle(a)-middle(b));
+  if(!anchors.length)continue;
+  const first=anchors[0],firstWord=words.filter(w=>sameLine(w,first)&&w.x>number.x+width*.12&&w.x<qty.x&&/[\p{L}]/u.test(w.text)).sort((a,b)=>a.x-b.x)[0];
+  const x=firstWord?.x??number.x+(qty.x-number.x)*.48;
+  const header={x,y:number.y,w:Math.max(30,(qty.x-number.x)*.18),h:Math.min(number.h,qty.h)};
+  return {header,number,qty,anchors,top:Math.max(0,Math.floor(number.y-number.h*.3)),left:Math.max(0,Math.floor(number.x-width*.035)),right:Math.min(width,Math.ceil(qty.x+qty.w*.7)),bottom};
  }
  return null;
 }
@@ -58,7 +79,7 @@ export function scopeRowsFromWords(words,width,height){
   const anchor=sorted[i],n=rowNo(anchor.text),center=middle(anchor);
   const top=i? (middle(sorted[i-1])+center)/2:Math.max(header.y+header.h,center-Math.max(anchor.h*1.3,14));
   const end=i+1<sorted.length?(center+middle(sorted[i+1]))/2:Math.min(bottom,center+Math.max(anchor.h*1.25,14));
-  const candidates=words.filter(w=>w.x>=header.x-header.w*.25&&w.x<right&&middle(w)>=top&&middle(w)<end&&w!==anchor).sort((a,b)=>a.x-b.x);
+  const candidates=words.filter(w=>w.x>=header.x-header.w*.25&&w.x<right&&w.confidence>=12&&middle(w)>=top&&middle(w)<end&&w!==anchor).sort((a,b)=>a.x-b.x);
   const accepted=[];for(const w of candidates){const prev=accepted.at(-1);if(prev&&w.x-(prev.x+prev.w)>Math.max(header.w*.8,anchor.h*2.5))break;if(!prev&&w.x-header.x>header.w*.9)continue;if(prev&&/^\d+(?:[.,]\d+)?$/.test(w.text)&&w.x-prev.x-prev.w>anchor.h*.6)break;accepted.push(w);}
   const desc=clean(accepted.map(w=>w.text).join(' '));if(/[\p{L}]/u.test(desc))rows.set(n,desc);
  }
@@ -67,4 +88,13 @@ export function scopeRowsFromWords(words,width,height){
 export function combineScopeRows(...sources){
  const rows=new Map();for(const source of sources)for(const [n,text] of source||[])if(!rows.has(n)&&text)rows.set(n,text);
  return [...rows.entries()].sort((a,b)=>a[0]-b[0]).map(([,text])=>text);
+}
+
+export function scopeLineBounds(table,width,height){
+ const anchors=table.anchors.filter((w,i,a)=>i===0||rowNo(w.text)!==rowNo(a[i-1].text));return anchors.map((a,i)=>{
+ const center=middle(a),prev=anchors[i-1],next=anchors[i+1];
+ const top=Math.max(0,table.header.y+table.header.h,prev?(middle(prev)+center)/2:center-Math.max(a.h*1.7,16));
+ const bottom=Math.min(height,table.bottom,next?(center+middle(next))/2:center+Math.max(a.h*1.7,16));
+ return {number:rowNo(a.text),left:Math.max(0,table.header.x-table.header.w*.4),right:Math.min(width,table.right),top,bottom};
+ }).filter(r=>r.right-r.left>30&&r.bottom-r.top>8);
 }

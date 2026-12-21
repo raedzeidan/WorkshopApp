@@ -57,3 +57,15 @@ test('spatial OCR pairs adjacent descriptions with row numbers even if word bloc
  const {rows}=scopeRowsFromWords(words,1000,600);
  assert.deepEqual(combineScopeRows(rows),['Check brakes','Replace wipers']);
 });
+
+import {cleanScope} from '../src/scope-parser.js';
+test('scope cleaning strips bleed-through glyphs without removing internal hyphens or A/C',()=>{
+ assert.equal(cleanScope('Check A/C doesnt cool - ~'),'Check A/C doesnt cool');
+ assert.equal(cleanScope('Check A/C doesnt cool=~ do ee t= FEE E'),'Check A/C doesnt cool');
+ assert.equal(cleanScope('Winter campaign - Electrical -'),'Winter campaign - Electrical');
+});
+test('scope fallback identifies numbered rows when Description is unreadable',()=>{
+ const w=(text,x,y,width=45,height=14)=>({text,x,y,w:width,h:height,confidence:92});
+ const words=[w('No.',210,785,28),w('ee',438,785,90),w('Qty.',684,785,34),w('10000',210,829),w('Check',437,829,52),w('A/C',494,829,25),w('doesnt',526,829,54),w('cool',588,829,32),w('-~',640,829,12),w('Payment',129,876,70),w('Terms',206,876),w('noise',790,829)];
+ assert.deepEqual(combineScopeRows(scopeRowsFromWords(words,1080,1440).rows),['Check A/C doesnt cool']);
+});
