@@ -195,3 +195,20 @@ test('manual correction is audited with a reason and does not fabricate scope co
  assert.match(ui,/canOverrideStages\(user.role\)&&<StageOverride/);
  assert.match(ui,/user.role==='admin'&&page==='home'\?<Admin/);
 });
+test('employee administration is admin-only and preserves historical records',async()=>{
+ const {readFile}=await import('node:fs/promises');
+ const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8'),ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
+ const block=server.slice(server.indexOf('async function manageEmployee'),server.indexOf('async function route'));
+ assert.match(block,/allow\(u,'admin'\)/);
+ assert.match(block,/role='admin' AND active/);
+ assert.match(block,/SELF_ADMIN_PROTECTED/);
+ assert.match(block,/SET active=false/);
+ assert.match(block,/UPDATE sessions SET expires_at=now\(\)/);
+ assert.match(block,/SET active=true/);
+ assert.doesNotMatch(block,/DELETE FROM employees/);
+ assert.match(server,/SET withdrawn_at=now\(\)/);
+ assert.match(server,/assignee_id=NULL WHERE vehicle_id=\$1 AND assignee_id=\$2 AND completed_at IS NULL/);
+ assert.match(ui,/t\('editEmployee'\)/);
+ assert.match(ui,/t\('removeEmployee'\)/);
+ assert.match(ui,/t\('restoreEmployee'\)/);
+});

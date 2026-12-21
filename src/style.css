@@ -40,3 +40,5 @@ input,select,textarea{font-size:16px;min-width:0;max-width:100%}
 .review-queue-card{margin-bottom:12px}.review-count{font-size:24px;font-weight:700}.review-pending{color:#805000;background:#fff5dd}.review-complete{color:#006b43;background:#e4f5ec}.review-complete small{margin-inline-start:6px}.review-queue-card .car-icon{background:var(--primary);color:var(--on-primary)}
 
 .stage-override{margin:16px 0 4px}.stage-link{display:flex;align-items:center;gap:7px;padding:8px 0;background:none;border:0;color:var(--muted);font:inherit;font-size:13px;cursor:pointer}.stage-editor .check-row{margin:0}.stage-editor h2{margin-top:0}.stage-change{background:#fff8e7;border-color:#d9ba75}.stage-editor textarea{min-height:70px}
+
+.employee-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.employee-actions .btn{min-width:0;font-size:13px;padding-inline:8px}.employee-actions .btn:only-child{grid-column:1/-1}

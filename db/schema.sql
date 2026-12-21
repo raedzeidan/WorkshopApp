@@ -81,3 +81,4 @@ CREATE TABLE IF NOT EXISTS workshop_review_delegation (
 );
 INSERT INTO workshop_review_delegation(singleton) VALUES(true) ON CONFLICT DO NOTHING;
 CREATE INDEX IF NOT EXISTS findings_pending_review_idx ON findings(created_at DESC) WHERE kind='finding' AND reviewed_at IS NULL;
+ALTER TABLE assignments ADD COLUMN IF NOT EXISTS withdrawn_at timestamptz;
