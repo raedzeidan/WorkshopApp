@@ -1,3 +1,4 @@
+import {scopeRowsFromText,combineScopeRows} from './scope-parser.js';
 // Parse both inline fields and the multi-column printed service-order layout.
 // Only use a numeric order guess when it is next to the printed Order No label.
 const norm=s=>String(s||'').replace(/[٠-٩]/g,c=>String(c.charCodeAt(0)-1632)).replace(/[۰-۹]/g,c=>String(c.charCodeAt(0)-1776)).replace(/\r/g,'').replace(/[–—−]/g,'-');
@@ -28,12 +29,7 @@ export function parseOrder(raw){
  const plateHeader=lines.findIndex(l=>/licen[cs]e|registration number|plate number/i.test(l)&&/\bVIN\b/i.test(l));
  if(plateHeader>=0){const row=lines.slice(plateHeader+1,plateHeader+4).find(l=>vinRe.test(l));if(row){const vin=row.match(vinRe);const before=row.slice(0,vin.index);result.license=before.match(/\b\d{1,3}\s*-\s*\d{3,7}\b/)?.[0]?.replace(/\s/g,'')||before.match(/\b[A-Z0-9]{1,4}\s+[0-9]{3,7}\b/i)?.[0]||'';}}
  if(!result.license){const plate=find(/(?:^|\n)\s*(?:licen[cs]e|registration|plate)(?:\s*(?:number|no\.?))?\s*[:=]?\s*(?:\n\s*)?(\d{1,3}\s*-\s*\d{3,7}|[A-Z0-9]{1,4}\s+[0-9]{3,7})\b/i);result.license=plate.replace(/\s*-\s*/g,'-');}
- const start=lines.findIndex(l=>/(?:^|\s)(?:no\.?|item)\s+description/i.test(l)||/description\s+qty/i.test(l));
- const end=lines.findIndex((l,i)=>i>start&&/payment\s*terms|payments\s*to|total\s*amount|recall checked/i.test(l));
- const work=lines.slice(start>=0?start+1:0,end>=0?end:undefined);
- const tasks=new Map();
- for(const l of work){const m=l.match(/(?:^|\s)(\d{4,6})\s+([A-Za-z].*)/);if(m){let desc=m[2].replace(/\s*[-|]+\s*$/,'').replace(/\s+-\s+[\d=|]+$/,'').trim();if(desc&&!/^(?:engine|customer|payment)\s+(?:no|terms)/i.test(desc))tasks.set(m[1],desc);}}
- result.scope=[...tasks.values()];
+ result.scope=combineScopeRows(scopeRowsFromText(text));
  return result;
 }
 export function mergeOrder(primary,secondary){

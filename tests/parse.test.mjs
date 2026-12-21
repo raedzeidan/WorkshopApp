@@ -40,3 +40,20 @@ test('notification settings are scoped to admins and employee creation persists 
  assert.match(server,/pin_hash,notifications,preferences/);
  assert.doesNotMatch(ui.slice(ui.indexOf('function Profile('),ui.indexOf('const defaults=')),/NotificationControls|<Toggle/);
 });
+
+import {scopeRowsFromText,scopeRowsFromWords,combineScopeRows} from '../src/scope-parser.js';
+test('scope parser excludes Model Description and preserves numbered task order',()=>{
+ const text='Make Model Description Mileage\nAudi A6 50000\nDescription\n10000 Replace brake pads\n20000 Check noise\n30000 Check electrical system\nPayment Terms\n40000 Must not be included';
+ assert.deepEqual(combineScopeRows(scopeRowsFromText(text)),['Replace brake pads','Check noise','Check electrical system']);
+ assert.equal(scopeRowsFromText('Model Description\n10000 Audi A6').size,0);
+});
+test('scope parser handles OCR reading the numbers and descriptions as separate columns',()=>{
+ const text='No. Description Qty. UoM\n10000\n2OOOO\n30000\nCheck brakes\nReplace wipers\nCheck AC\nPayment Terms';
+ assert.deepEqual(combineScopeRows(scopeRowsFromText(text)),['Check brakes','Replace wipers','Check AC']);
+});
+test('spatial OCR pairs adjacent descriptions with row numbers even if word blocks are out of order',()=>{
+ const w=(text,x,y,width=55,height=14)=>({text,x,y,w:width,h:height,confidence:93});
+ const words=[w('Model',140,50),w('Description',210,50,90),w('No.',80,100,22),w('Description',260,100,90),w('Qty.',530,100,35),w('Replace',260,150),w('wipers',325,150),w('Check',260,125),w('brakes',320,125),w('10000',80,125),w('20000',80,150),w('Payment',70,190),w('scan-noise',920,125)];
+ const {rows}=scopeRowsFromWords(words,1000,600);
+ assert.deepEqual(combineScopeRows(rows),['Check brakes','Replace wipers']);
+});

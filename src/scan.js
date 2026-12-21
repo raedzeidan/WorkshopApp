@@ -1,4 +1,5 @@
 import {parseOrder,mergeOrder} from './order-parser.js';
+import {wordsFromTsv,scopeRowsFromWords,scopeRowsFromText,combineScopeRows} from './scope-parser.js';
 
 async function prep(file,enhance=false){
  const url=URL.createObjectURL(file);
@@ -16,17 +17,36 @@ async function prep(file,enhance=false){
   ctx.putImageData(img,0,0);return c;
  }finally{URL.revokeObjectURL(url)}
 }
+function cropTable(canvas,table){
+ const width=table.right-table.left,height=table.bottom-table.top;
+ if(width<30||height<30)return null;
+ const scale=Math.min(2.6,2400/Math.max(width,height));
+ const c=document.createElement('canvas');c.width=Math.round(width*scale);c.height=Math.round(height*scale);
+ const ctx=c.getContext('2d');ctx.imageSmoothingQuality='high';ctx.drawImage(canvas,table.left,table.top,width,height,0,0,c.width,c.height);return c;
+}
 export async function scanJobCard(file){
  const {createWorker,PSM}=await import('tesseract.js');
  const canvas=await prep(file);const worker=await createWorker('eng');
+ const read=async(image,mode)=>{
+  await worker.setParameters({tessedit_pageseg_mode:mode,preserve_interword_spaces:'1'});
+  const {data}=await worker.recognize(image,{}, {text:true,tsv:true});
+  const {rows,table}=scopeRowsFromWords(wordsFromTsv(data.tsv),image.width,image.height);
+  return {output:parseOrder(data.text),textRows:scopeRowsFromText(data.text),rows,table,image};
+ };
  try{
-  await worker.setParameters({tessedit_pageseg_mode:PSM.SINGLE_BLOCK,preserve_interword_spaces:'1'});
-  const first=await worker.recognize(canvas);let output=parseOrder(first.data.text);
-  // Avoid running two expensive OCR passes when the first found all fields.
-  if(['order_number','vin','license','make','model','mileage'].every(k=>output[k])&&output.scope.length)return output;
-  // A second layout pass helps with column separation and faint text.
-  await worker.setParameters({tessedit_pageseg_mode:PSM.AUTO,preserve_interword_spaces:'1'});
-  const enhanced=await prep(file,true);const second=await worker.recognize(enhanced);output=mergeOrder(output,parseOrder(second.data.text));
+  const first=await read(canvas,PSM.SINGLE_BLOCK);let output=first.output,passes=[first];
+  // Preserve fields already recognized. A dedicated scope pass is never skipped.
+  if(!first.table||!['order_number','vin','license','make','model','mileage'].every(k=>output[k])){
+   const enhanced=await prep(file,true);const second=await read(enhanced,PSM.AUTO);passes.push(second);output=mergeOrder(output,second.output);
+  }
+  const source=passes.filter(p=>p.table).sort((a,b)=>b.rows.size-a.rows.size)[0];
+  if(source){
+   const crop=cropTable(source.image,source.table);
+   if(crop){try{passes.push(await read(crop,PSM.SINGLE_BLOCK))}catch{/* Preserve successfully extracted data from the full image. */}}
+  }
+  // Match by printed row number, retain each genuine task once and in document order.
+  const spatial=passes.map(p=>p.rows).sort((a,b)=>b.size-a.size);
+  output.scope=combineScopeRows(...spatial,...passes.map(p=>p.textRows));
   return output;
  }finally{await worker.terminate()}
 }
