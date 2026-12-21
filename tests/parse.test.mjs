@@ -95,3 +95,21 @@ test('appointment counts are validated without accepting empty or fractional fie
  assert.equal(validAppointmentCounts(good,keys),true);
  for(const x of ['',-1,1.2,1001])assert.equal(validAppointmentCounts({...good,Audi:x},keys),false);
 });
+
+import {cardGeometry,columnScope,plateFromCrop} from '../src/card-geometry.js';
+test('slanted job card uses independent columns and keeps precisely the printed task order',()=>{
+ const w=(text,x,y,width=45,height=14)=>({text,x,y,w:width,h:height,confidence:95});
+ const words=[w('License',150,615,53),w('VIN',313,608,25),w('Engine',151,656),w('Labor',314,647),w('No.',248,711,20),w('Description',448,699,79),w('Qty.',658,687,27),w('40000',250,748,42),w('20000',251,768,42),w('Payment',179,813,80)];
+ const g=cardGeometry(words,1080,1440);
+ assert.ok(g.table.slope<-.035&&g.table.slope>-.08);
+ assert.ok(g.table.num.left<250&&g.table.num.right>292);
+ assert.ok(g.table.description.left<448&&g.table.description.right>675);
+ assert.ok(g.plate.left<150&&g.plate.right<313);
+ assert.deepEqual(columnScope('10000\n20000','Inspection service -\nCheck noise when turning fully -',cleanScope),['Inspection service','Check noise when turning fully']);
+ assert.equal(columnScope('10000\n20000','Merged tasks',cleanScope),null);
+ assert.equal(plateFromCrop('11 - 1993\n'),'11-1993');
+ assert.equal(plateFromCrop('11-1993\n22-1234'),'');
+});
+test('alternate OCR passes are never combined into extra work items',()=>{
+ assert.deepEqual(combineScopeRows(new Map([[10000,'Inspection service'],[20000,'Check noise']]),new Map([[40000,'Inspection service']])),['Inspection service','Check noise']);
+});

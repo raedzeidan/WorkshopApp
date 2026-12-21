@@ -86,8 +86,8 @@ export function scopeRowsFromWords(words,width,height){
  return {rows,table};
 }
 export function combineScopeRows(...sources){
- const rows=new Map();for(const source of sources)for(const [n,text] of source||[])if(!rows.has(n)&&text)rows.set(n,text);
- return [...rows.entries()].sort((a,b)=>a[0]-b[0]).map(([,text])=>text);
+ const best=sources.filter(s=>s?.size).sort((a,b)=>b.size-a.size)[0];
+ return best?[...best.values()]:[];
 }
 
 export function scopeLineBounds(table,width,height){
