@@ -1,4 +1,5 @@
 import pg from 'pg';
+import {appointmentEditors,appointmentDate,validAppointmentCounts} from '../src/appointment-policy.js';
 import {randomBytes,createHash} from 'node:crypto';
 const {Pool}=pg;
 const pool=new Pool({connectionString:process.env.DATABASE_URL,max:5,connectionTimeoutMillis:10000,idleTimeoutMillis:30000});
@@ -109,7 +110,14 @@ async function route(req){
  if(path==='/notifications'&&method==='GET')return respond(await query(pool,'SELECT * FROM notifications WHERE employee_id=$1 ORDER BY created_at DESC LIMIT 200',[u.id]));
  if(path==='/notifications/read'&&method==='POST'){await query(pool,'UPDATE notifications SET read_at=now() WHERE employee_id=$1 AND read_at IS NULL',[u.id]);return respond({ok:true})}
  if(path==='/appointments'&&method==='GET')return respond(await query(pool,"SELECT day::text,brand,count FROM appointments WHERE day BETWEEN (now() AT TIME ZONE 'Asia/Amman')::date AND (now() AT TIME ZONE 'Asia/Amman')::date+1 ORDER BY day,brand"));
- if(path==='/appointments'&&method==='POST'){allow(u,'manager','supervisor');const b=await body(req);if(!b.counts||brands.some(k=>!Number.isInteger(b.counts[k])||b.counts[k]<0||b.counts[k]>1000))fail(400,'INVALID_INPUT');await tx(async c=>{for(const k of brands)await query(c,"INSERT INTO appointments(day,brand,count,updated_by) VALUES((now() AT TIME ZONE 'Asia/Amman')::date+1,$1,$2,$3) ON CONFLICT(day,brand) DO UPDATE SET count=EXCLUDED.count,updated_by=EXCLUDED.updated_by,updated_at=now()",[k,b.counts[k],u.id]);await query(c,"INSERT INTO notifications(employee_id,event,detail) SELECT id,'appointments_published','' FROM employees WHERE active AND notifications AND id<>$1 AND COALESCE((preferences->>'appointments_published')::boolean,true)",[u.id])});return respond({ok:true})}
+ if(path==='/appointments'&&method==='POST'){
+  allow(u,...appointmentEditors);const b=await body(req);const day=appointmentDate(b.day);
+  if(!day||!validAppointmentCounts(b.counts,brands))fail(400,'INVALID_INPUT');
+  await tx(async c=>{
+   for(const k of brands)await query(c,"INSERT INTO appointments(day,brand,count,updated_by) VALUES($1::date,$2,$3,$4::uuid) ON CONFLICT(day,brand) DO UPDATE SET count=EXCLUDED.count,updated_by=EXCLUDED.updated_by,updated_at=now()",[day,k,b.counts[k],u.id]);
+   await query(c,"INSERT INTO notifications(employee_id,event,detail) SELECT id,'appointments_published',$2::text FROM employees WHERE active AND notifications AND id<>$1::uuid AND COALESCE((preferences->>'appointments_published')::boolean,true)",[u.id,day]);
+  });return respond({ok:true,day})
+ }
  fail(404,'NOT_FOUND');
 }
 export default {async fetch(req){try{return await route(req)}catch(e){if(e.code==='23505')return respond({error:'DUPLICATE'},409);if(e.code==='22P02'||e.code==='23514')return respond({error:'INVALID_INPUT'},400);if(!e.status)console.error('workshop_api_failure',{method:req.method,code:e.code||'unknown'});return respond({error:e.status?e.message:'SERVER_ERROR'},e.status||500)}}};

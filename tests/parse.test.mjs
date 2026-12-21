@@ -76,3 +76,22 @@ test('notification INSERT explicitly types parameters shared by SELECT and UUID 
  assert.match(server,/vehicle_id=\$1::uuid/);
  assert.match(server,/e\.preferences->>\(\$2::text\)/);
 });
+
+import {canEditAppointments,appointmentDate,ammanDay,validAppointmentCounts} from '../src/appointment-policy.js';
+test('appointments can be edited only by main admin and workshop manager',()=>{
+ assert.deepEqual(['admin','manager','supervisor','advisor','leader','technician','quality','support','washing'].filter(canEditAppointments),['admin','manager']);
+});
+test('appointment dates use Amman calendar and only today/tomorrow are valid',()=>{
+ const now=new Date('2026-12-31T22:10:00Z');
+ assert.equal(ammanDay(0,now),'2027-01-01');
+ assert.equal(appointmentDate('2027-01-01',now),'2027-01-01');
+ assert.equal(appointmentDate('2027-01-02',now),'2027-01-02');
+ assert.equal(appointmentDate('2026-12-31',now),null);
+ assert.equal(appointmentDate('2027-01-03',now),null);
+ assert.equal(appointmentDate(undefined,now),'2027-01-02');
+});
+test('appointment counts are validated without accepting empty or fractional fields',()=>{
+ const keys=['Audi','Volkswagen','Skoda','Other'],good={Audi:3,Volkswagen:0,Skoda:8,Other:1};
+ assert.equal(validAppointmentCounts(good,keys),true);
+ for(const x of ['',-1,1.2,1001])assert.equal(validAppointmentCounts({...good,Audi:x},keys),false);
+});

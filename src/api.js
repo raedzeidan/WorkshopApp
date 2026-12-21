@@ -10,4 +10,4 @@ export const roles=['admin','advisor','manager','leader','supervisor','technicia
 export const categories=['electrical','mechanical','tires','recall','maintenance'];
 export const eventTypes=['received','handover','assigned','start','task_done','task_reopened','finding','support','support_accepted','finish','quality','return','rework','release','washed','deliver','waiting_changed','appointments_published','archived'];
 export const colors={Audi:'#111111',Volkswagen:'#0076C7',Skoda:'#78FAAE',Other:'#71777B'};
-export function localDay(offset=0){let d=new Date();d.setDate(d.getDate()+offset);return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Amman',year:'numeric',month:'2-digit',day:'2-digit'}).format(d)}
+export {ammanDay as localDay} from './appointment-policy.js';
