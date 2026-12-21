@@ -70,3 +70,14 @@ CREATE INDEX IF NOT EXISTS notifications_employee_idx ON notifications(employee_
 CREATE INDEX IF NOT EXISTS assignments_employee_idx ON assignments(employee_id,vehicle_id);
 CREATE INDEX IF NOT EXISTS findings_vehicle_idx ON findings(vehicle_id);
 CREATE INDEX IF NOT EXISTS sessions_employee_idx ON sessions(employee_id);
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS reviewed_at timestamptz;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS reviewed_by uuid REFERENCES employees(id);
+CREATE TABLE IF NOT EXISTS workshop_review_delegation (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+ delegate_id uuid REFERENCES employees(id),
+ delegated_by uuid REFERENCES employees(id),
+ expires_at timestamptz,
+ updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO workshop_review_delegation(singleton) VALUES(true) ON CONFLICT DO NOTHING;
+CREATE INDEX IF NOT EXISTS findings_pending_review_idx ON findings(created_at DESC) WHERE kind='finding' AND reviewed_at IS NULL;

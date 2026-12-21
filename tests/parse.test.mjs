@@ -139,3 +139,30 @@ test('conflicting valid OCR values are flagged; matching targeted reads outweigh
  assert.equal(selectReading([{value:'11-1234',confidence:44,targeted:true}]).review,true);
  assert.equal(selectReading([]).review,true);
 });
+
+import {canReviewAdditionalWork,canSeeReviewQueue,reviewRecipients} from '../src/review-policy.js';
+test('additional work goes only to original advisor and current reviewer, not other advisors or leaders',()=>{
+ const employees=[
+  {id:'manager',role:'manager',active:true},{id:'leader1',role:'leader',active:true},{id:'leader2',role:'leader',active:true},
+  {id:'sa1',role:'advisor',active:true},{id:'sa2',role:'advisor',active:true},{id:'tech',role:'technician',active:true},{id:'inactive',role:'manager',active:false}
+ ];
+ const delegate={delegate_id:'leader1'};
+ assert.deepEqual(reviewRecipients(employees,'sa1',null,'tech'),['manager','sa1']);
+ assert.deepEqual(reviewRecipients(employees,'sa1',delegate,'tech'),['leader1','sa1']);
+ assert.equal(canReviewAdditionalWork(employees[0],delegate),false);
+ assert.equal(canReviewAdditionalWork(employees[1],delegate),true);
+ assert.equal(canReviewAdditionalWork(employees[2],delegate),false);
+ assert.equal(canSeeReviewQueue(employees[0],delegate),true);
+ assert.equal(canSeeReviewQueue(employees[2],delegate),false);
+ assert.equal(canReviewAdditionalWork(employees[0],null),true);
+ assert.equal(canReviewAdditionalWork(employees[3],null),false);
+});
+test('review authority is enforced on backend and attachment submission awaits a committed response',async()=>{
+ const {readFile}=await import('node:fs/promises');
+ const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8'),ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
+ assert.match(server,/allow\(u,'manager'\);\s*if\(b.delegate_id/);
+ assert.match(server,/if\(!canReviewAdditionalWork\(u,delegation\)\)fail\(403/);
+ assert.match(server,/\[v\.advisor_id,delegation\?\.delegate_id\]/);
+ assert.match(server,/reviewed_at=now\(\),reviewed_by=\$2/);
+ assert.match(ui,/await api\('\/vehicles\/'\+v.id\+'\/findings','POST',[^;]+;[\s\S]{0,180}Sent\(true\)/);
+});
