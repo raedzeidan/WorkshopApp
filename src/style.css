@@ -42,3 +42,30 @@ input,select,textarea{font-size:16px;min-width:0;max-width:100%}
 .stage-override{margin:16px 0 4px}.stage-link{display:flex;align-items:center;gap:7px;padding:8px 0;background:none;border:0;color:var(--muted);font:inherit;font-size:13px;cursor:pointer}.stage-editor .check-row{margin:0}.stage-editor h2{margin-top:0}.stage-change{background:#fff8e7;border-color:#d9ba75}.stage-editor textarea{min-height:70px}
 
 .employee-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.employee-actions .btn{min-width:0;font-size:13px;padding-inline:8px}.employee-actions .btn:only-child{grid-column:1/-1}
+
+/* Semantic workflow colors are independent of the employee's brand. */
+.status.received{background:#eceff2;color:#465568}
+.status.workshop{background:#fff2cc;color:#805100}
+.status.assigned{background:#e0efff;color:#0058a5}
+.status.in_progress{background:#e0f5f2;color:#08685a}
+.status.leader_review{background:#fce7ca;color:#8c4300}
+.status.quality{background:#eee7ff;color:#5c2ca4}
+.status.washing{background:#dff4ff;color:#006381}
+.status.ready{background:#e0f5e8;color:#17653d}
+.status.delivered{background:#e9efdf;color:#405e20}
+.status.additional-work{background:#fce7ed;color:#a32650}
+.status.review-pending{background:#fff2cc;color:#805100}
+.status.review-complete{background:#e4f5ec;color:#006b43}
+.vehicle-status-stack{display:grid;gap:5px}
+.accordion{border:1px solid #d9dfe3;border-radius:8px;margin:12px 0;background:#fff;overflow:hidden}
+.accordion-header{width:100%;min-height:56px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px;background:#fff;border:0;text-align:start;color:var(--text,#111);font:inherit;cursor:pointer}
+.accordion-title{min-width:0;display:flex;flex-direction:column;gap:4px;overflow-wrap:anywhere}
+.accordion-header svg{flex-shrink:0;transition:transform .16s ease;color:#667383}
+.accordion-header .rotated{transform:rotate(180deg)}
+.accordion-body{border-top:1px solid #e1e5e8;padding:12px;display:flex;flex-direction:column;gap:10px}
+.accordion-body .panel{margin:0}
+.additional-accordion .accordion-header{background:#fce7ed;color:#a32650}
+.attachment-preview{display:grid;gap:4px;margin-block:8px;min-width:0}
+.attachment-image{display:block;width:100%;border:0;padding:0;background:#f3f4f5;cursor:zoom-in;border-radius:6px;overflow:hidden}
+.attachment-image img{display:block;width:100%;max-height:240px;object-fit:contain}
+.attachment-preview audio{width:100%;max-width:100%}

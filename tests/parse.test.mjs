@@ -212,3 +212,17 @@ test('employee administration is admin-only and preserves historical records',as
  assert.match(ui,/t\('removeEmployee'\)/);
  assert.match(ui,/t\('restoreEmployee'\)/);
 });
+test('QC choices follow waiting flag, findings are private to non-QC, and state colors are complete',async()=>{
+ const {readFile}=await import('node:fs/promises');
+ const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8'),ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8'),css=await readFile(new URL('../src/style.css',import.meta.url),'utf8');
+ assert.match(ui,/ab\(v.waiting\?'release':'sendToWash','release',\{note,expected_waiting:v.waiting\}\)/);
+ assert.match(server,/expected_waiting!==v.waiting/);
+ assert.match(server,/if\(v.waiting\)result='ready'/);
+ assert.match(server,/findings=u.role==='quality'\?\[\]/);
+ assert.match(server,/pending_additional_work/);
+ assert.match(server,/if\(u.role==='quality'\)fail\(403,'FORBIDDEN'\);const \[f\]=await query\(pool,'SELECT a\.\*/);
+ assert.match(ui,/aria-expanded=\{open\}/);
+ assert.match(ui,/Accordion key=\{kind\}/);
+ assert.match(ui,/Accordion key=\{e.id\}/);
+ for(const status of ['received','workshop','assigned','in_progress','leader_review','quality','washing','ready','delivered','additional-work'])assert.ok(css.includes('.status.'+status),status);
+});
