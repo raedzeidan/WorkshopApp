@@ -8,6 +8,6 @@ export async function api(path,method='GET',body){const token=getSession();const
 export const brands=['Audi','Volkswagen','Skoda','Other'];
 export const roles=['admin','advisor','manager','leader','supervisor','technician','support','quality','washing'];
 export const categories=['electrical','mechanical','tires','recall','maintenance'];
-export const eventTypes=['received','handover','assigned','start','task_done','task_reopened','finding','finding_reviewed','support','support_accepted','finish','quality','return','rework','release','washed','deliver','waiting_changed','appointments_published','archived'];
+export const eventTypes=['received','handover','assigned','start','task_done','task_reopened','finding','finding_reviewed','stage_override','support','support_accepted','finish','quality','return','rework','release','washed','deliver','waiting_changed','appointments_published','archived'];
 export const colors={Audi:'#111111',Volkswagen:'#0076C7',Skoda:'#78FAAE',Other:'#71777B'};
 export {ammanDay as localDay} from './appointment-policy.js';

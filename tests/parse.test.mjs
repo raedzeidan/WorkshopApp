@@ -166,3 +166,32 @@ test('review authority is enforced on backend and attachment submission awaits a
  assert.match(server,/reviewed_at=now\(\),reviewed_by=\$2/);
  assert.match(ui,/await api\('\/vehicles\/'\+v.id\+'\/findings','POST',[^;]+;[\s\S]{0,180}Sent\(true\)/);
 });
+
+import {canOverrideStages,workflowStages,stageIndex,stageSelection,canTargetStage,requiresAssignment,reopenAssignments} from '../src/stage-policy.js';
+test('manual stage correction is restricted to admin and manager and keeps an ordered workflow',()=>{
+ assert.deepEqual(['admin','manager','leader','supervisor','technician','advisor','quality','washing','support'].filter(canOverrideStages),['admin','manager']);
+ assert.equal(stageIndex('received'),-1);
+ assert.equal(stageSelection('received',false,4,true),'quality');
+ assert.equal(stageSelection('delivered',false,3,false),'in_progress');
+ assert.equal(stageSelection('workshop',false,0,false),'received');
+ assert.equal(canTargetStage('archived',false),false);
+ assert.equal(canTargetStage('washing',true),false);
+ assert.equal(workflowStages(true).find(s=>s.key==='stageQualityPassed').status,'ready');
+ assert.equal(workflowStages(true).some(s=>s.key==='stageWashingDone'),false);
+ assert.equal(requiresAssignment('assigned'),true);
+ assert.equal(requiresAssignment('in_progress'),true);
+ assert.equal(reopenAssignments('quality','in_progress',false),true);
+ assert.equal(reopenAssignments('in_progress','quality',false),false);
+ assert.equal(reopenAssignments('delivered','quality',false),false);
+});
+test('manual correction is audited with a reason and does not fabricate scope completion',async()=>{
+ const {readFile}=await import('node:fs/promises');
+ const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8'),ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
+ const block=server.slice(server.indexOf('async function overrideStages'),server.indexOf('async function checkTask'));
+ assert.match(block,/if\(!canOverrideStages\(u.role\)\)fail\(403/);
+ assert.match(block,/STAGE_CHANGED/);
+ assert.match(block,/stage_override.*from:v.status,to:b.status,reason:b.reason.trim\(\)/);
+ assert.doesNotMatch(block,/UPDATE work_items/);
+ assert.match(ui,/canOverrideStages\(user.role\)&&<StageOverride/);
+ assert.match(ui,/user.role==='admin'&&page==='home'\?<Admin/);
+});

@@ -1,6 +1,7 @@
 import pg from 'pg';
 import {appointmentEditors,appointmentDate,validAppointmentCounts} from '../src/appointment-policy.js';
 import {canReviewAdditionalWork,canSeeReviewQueue} from '../src/review-policy.js';
+import {canOverrideStages,canTargetStage,requiresAssignment,reopenAssignments} from '../src/stage-policy.js';
 import {randomBytes,createHash} from 'node:crypto';
 const {Pool}=pg;
 const pool=new Pool({connectionString:process.env.DATABASE_URL,max:5,connectionTimeoutMillis:10000,idleTimeoutMillis:30000});
@@ -13,7 +14,7 @@ const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const required=(x,n=200)=>typeof x==='string'&&x.trim().length>0&&x.length<=n;
 const allow=(u,...r)=>{if(!r.includes(u.role))fail(403,'FORBIDDEN')};
 const query=async(c,s,p=[])=> (await c.query(s,p)).rows;
-const notificationEvents=['received','handover','assigned','start','task_done','task_reopened','finding','finding_reviewed','support','support_accepted','finish','quality','return','rework','release','washed','deliver','waiting_changed','appointments_published','archived'];
+const notificationEvents=['received','handover','assigned','start','task_done','task_reopened','finding','finding_reviewed','stage_override','support','support_accepted','finish','quality','return','rework','release','washed','deliver','waiting_changed','appointments_published','archived'];
 function notificationSettings(b,defaults=false){
  if(defaults&&b.notifications===undefined&&b.preferences===undefined)return {notifications:true,preferences:{}};
  if(typeof b.notifications!=='boolean'||!b.preferences||typeof b.preferences!=='object'||Array.isArray(b.preferences)||Object.entries(b.preferences).some(([k,v])=>!notificationEvents.includes(k)||typeof v!=='boolean'))fail(400,'INVALID_INPUT');
@@ -21,12 +22,12 @@ function notificationSettings(b,defaults=false){
 }
 const publicFields='id,employee_no,name,role,brand,active,notifications,preferences';
 const allowedScope=(u)=>['manager','supervisor','quality','washing','support','leader'].includes(u.role);
-async function access(c,u,id,lock=false){
+async function access(c,u,id,lock=false,allowAdmin=false){
  const [v]=await query(c,'SELECT * FROM vehicles WHERE id=$1'+(lock?' FOR UPDATE':''),[id]);
  if(!v||v.status==='archived')fail(404,'NOT_FOUND');
  if(u.role==='advisor'&&v.advisor_id!==u.id&&!(await query(c,"SELECT 1 FROM employees WHERE id=$1 AND role='manager'",[v.advisor_id])).length)fail(403,'FORBIDDEN');
  if(u.role==='technician'&&!(await query(c,'SELECT 1 FROM assignments WHERE vehicle_id=$1 AND employee_id=$2',[id,u.id])).length)fail(403,'FORBIDDEN');
- if(!allowedScope(u)&&!['advisor','technician'].includes(u.role))fail(403,'FORBIDDEN');
+ if(!allowedScope(u)&&!['advisor','technician'].includes(u.role)&&!(allowAdmin&&u.role==='admin'))fail(403,'FORBIDDEN');
  return v;
 }
 async function event(c,u,v,event,detail='',targets=[]){
@@ -108,10 +109,10 @@ async function login(req){const b=await body(req);if(!required(b.employee_no,32)
  });if(result.error)fail(result.status,result.error);return result}
 async function listVehicles(u){
  const filter=u.role==='advisor'?" AND (v.advisor_id=$1 OR EXISTS(SELECT 1 FROM employees e WHERE e.id=v.advisor_id AND e.role='manager'))":u.role==='technician'?' AND EXISTS(SELECT 1 FROM assignments a WHERE a.vehicle_id=v.id AND a.employee_id=$1)':'';
- if(!allowedScope(u)&&!['advisor','technician'].includes(u.role))return [];
+ if(!allowedScope(u)&&!['advisor','technician','admin'].includes(u.role))return [];
  return query(pool,`SELECT v.*, (SELECT count(*)::int FROM work_items w WHERE w.vehicle_id=v.id) AS total_tasks,(SELECT count(*)::int FROM work_items w WHERE w.vehicle_id=v.id AND completed_at IS NOT NULL) AS done_tasks FROM vehicles v WHERE v.status<>'archived'${filter} ORDER BY v.updated_at DESC LIMIT 300`,filter?[u.id]:[]);
 }
-async function detail(u,id){const v=await access(pool,u,id);const work=await query(pool,'SELECT * FROM work_items WHERE vehicle_id=$1 ORDER BY id',[id]);const assignments=await query(pool,'SELECT a.*,e.name FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1',[id]);const delegation=await reviewDelegation(pool);const findings=await query(pool,`SELECT f.*,e.name,(SELECT name FROM employees WHERE id=f.reviewed_by) AS reviewer_name,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'mime',a.mime,'filename',a.filename)) FROM attachments a WHERE a.finding_id=f.id),'[]') attachments FROM findings f JOIN employees e ON e.id=f.author_id WHERE f.vehicle_id=$1 ORDER BY f.created_at DESC`,[id]);const timeline=['advisor','manager'].includes(u.role)?await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]):[];return {vehicle:v,work,assignments,findings,timeline,can_review_findings:canReviewAdditionalWork(u,delegation)}}
+async function detail(u,id){const v=await access(pool,u,id,false,true);if(u.role==='admin'){const timeline=await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]);return {vehicle:v,timeline,work:[],assignments:[],findings:[],can_review_findings:false}}const work=await query(pool,'SELECT * FROM work_items WHERE vehicle_id=$1 ORDER BY id',[id]);const assignments=await query(pool,'SELECT a.*,e.name FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1',[id]);const delegation=await reviewDelegation(pool);const findings=await query(pool,`SELECT f.*,e.name,(SELECT name FROM employees WHERE id=f.reviewed_by) AS reviewer_name,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'mime',a.mime,'filename',a.filename)) FROM attachments a WHERE a.finding_id=f.id),'[]') attachments FROM findings f JOIN employees e ON e.id=f.author_id WHERE f.vehicle_id=$1 ORDER BY f.created_at DESC`,[id]);const timeline=['advisor','manager'].includes(u.role)?await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]):[];return {vehicle:v,work,assignments,findings,timeline,can_review_findings:canReviewAdditionalWork(u,delegation)}}
 async function createVehicle(u,b){allow(u,'advisor','manager');if(!/^SO\d{6}$/.test(b.order_number)||!Number.isInteger(Number(b.mileage))||Number(b.mileage)<0||!brands.includes(b.make)||!required(b.model,120)||!required(b.license,32)||!required(b.vin,32)||!Array.isArray(b.scope)||!b.scope.length||b.scope.length>100||b.scope.some(s=>!required(s,500)))fail(400,'INVALID_INPUT');
  return tx(async c=>{const [v]=await query(c,'INSERT INTO vehicles(order_number,mileage,make,model,license,vin,waiting,advisor_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[b.order_number,Number(b.mileage),b.make,b.model.trim(),b.license.trim(),b.vin.trim(),!!b.waiting,u.id]);for(const s of b.scope)await query(c,'INSERT INTO work_items(vehicle_id,description) VALUES($1,$2)',[v.id,s.trim()]);await event(c,u,v,'received',v.order_number,['leader','supervisor','manager']);return v})}
 const transitions={
@@ -144,6 +145,24 @@ async function changeVehicle(u,id,b){return tx(async c=>{const v=await access(c,
  if(a==='release'&&v.waiting)result='ready';
  await query(c,'UPDATE vehicles SET status=$2,updated_at=now() WHERE id=$1',[id,result]);await event(c,u,v,a,b.note?.slice(0,1000)||'',result==='quality'?['quality','manager']:result==='washing'?['washing','manager']:result==='ready'?['advisor','manager']:['leader','supervisor','manager']);return {status:result};
  })}
+// Manual stage correction is a distinct operation, never a normal role action.
+async function overrideStages(u,id,b){
+ if(!canOverrideStages(u.role))fail(403,'FORBIDDEN');
+ if(!required(b.reason,500)||typeof b.expected_status!=='string'||typeof b.expected_updated_at!=='string')fail(400,'INVALID_INPUT');
+ return tx(async c=>{
+  const v=await access(c,u,id,true,true);
+  if(v.status!==b.expected_status||new Date(v.updated_at).getTime()!==new Date(b.expected_updated_at).getTime())fail(409,'STAGE_CHANGED');
+  if(!canTargetStage(b.status,v.waiting))fail(400,'INVALID_INPUT');
+  if(v.status===b.status)return {status:v.status};
+  if(requiresAssignment(b.status)&&!(await query(c,"SELECT 1 FROM assignments a JOIN employees e ON a.employee_id=e.id WHERE a.vehicle_id=$1 AND e.active AND e.role='technician' LIMIT 1",[id])).length)fail(409,'STAGE_NEEDS_ASSIGNMENT');
+  // Never fabricate technician checklist completion or timestamps for skipped stages.
+  if(reopenAssignments(v.status,b.status,v.waiting))await query(c,'UPDATE assignments SET completed_at=NULL WHERE vehicle_id=$1',[id]);
+  await query(c,'UPDATE vehicles SET status=$2,updated_at=now() WHERE id=$1',[id,b.status]);
+  const rolesByStatus={received:['leader','supervisor','manager'],workshop:['leader','supervisor','manager'],assigned:['manager'],in_progress:['manager'],leader_review:['leader','manager','supervisor'],quality:['quality','manager'],washing:['washing','manager'],ready:['advisor','manager'],delivered:['manager']};
+  await event(c,u,v,'stage_override',JSON.stringify({from:v.status,to:b.status,reason:b.reason.trim()}),rolesByStatus[b.status]);
+  return {status:b.status};
+ });
+}
 async function checkTask(u,id,b){allow(u,'technician');return tx(async c=>{const v=await access(c,u,id,true);if(!['assigned','in_progress'].includes(v.status))fail(409,'INVALID_STATE');const [w]=await query(c,'UPDATE work_items SET completed_at=CASE WHEN $3 THEN now() ELSE NULL END,completed_by=CASE WHEN $3 THEN $4::uuid ELSE NULL END WHERE vehicle_id=$1 AND id=$2 AND (assignee_id IS NULL OR assignee_id=$4) RETURNING *',[id,b.id,!!b.done,u.id]);if(!w)fail(404,'NOT_FOUND');await event(c,u,v,b.done?'task_done':'task_reopened',w.description,['leader','manager']);return w})}
 async function finding(u,id,b){allow(u,'technician','leader','supervisor','manager','quality','support');if(!['finding','support'].includes(b.kind)||typeof b.note!=='string'||b.note.length>4000||(!b.note.trim()&&!b.files?.length)||!Array.isArray(b.files)||b.files.length>4)fail(400,'INVALID_INPUT');return tx(async c=>{const delegation=b.kind==='finding'?await reviewDelegation(c,true):null;const v=await access(c,u,id,true);if(u.role==='technician'&&!['assigned','in_progress'].includes(v.status))fail(409,'INVALID_STATE');const [f]=await query(c,'INSERT INTO findings(vehicle_id,author_id,note,kind) VALUES($1,$2,$3,$4) RETURNING *',[id,u.id,b.note,b.kind]);for(const file of b.files){if(!required(file.name,128)||!/^image\/(jpeg|png|webp)$|^audio\/(webm|ogg|mpeg|mp4|wav|x-m4a|aac)(;.*)?$/.test(file.mime)||!required(file.data,3_500_000)||!/^data:[^;]+(?:;[^;,]+)*;base64,[A-Za-z0-9+/=]+$/.test(file.data))fail(400,'INVALID_FILE');await query(c,'INSERT INTO attachments(finding_id,mime,filename,data) VALUES($1,$2,$3,$4)',[f.id,file.mime,file.name,file.data]);}if(b.kind==='finding')await findingNotice(c,u,v,'finding',b.note.slice(0,500)||v.order_number,delegation);else await event(c,u,v,b.kind,b.note.slice(0,500),['support','leader','manager']);return f})}
 async function route(req){
@@ -167,8 +186,8 @@ async function route(req){
  if(reviewMatch&&method==='POST')return respond(await markFindingReviewed(u,reviewMatch[1]));
  if(path==='/vehicles'&&method==='GET')return respond(await listVehicles(u));
  if(path==='/vehicles'&&method==='POST')return respond(await createVehicle(u,await body(req)),201);
- m=path.match(/^\/vehicles\/([0-9a-f-]+)(?:\/(action|check|findings))?$/);
- if(m){const [_,id,action]=m;if(method==='GET'&&!action)return respond(await detail(u,id));if(method==='POST'&&action==='action')return respond(await changeVehicle(u,id,await body(req)));if(method==='POST'&&action==='check')return respond(await checkTask(u,id,await body(req)));if(method==='POST'&&action==='findings')return respond(await finding(u,id,await body(req)))}
+ m=path.match(/^\/vehicles\/([0-9a-f-]+)(?:\/(action|check|findings|stage-override))?$/);
+ if(m){const [_,id,action]=m;if(method==='GET'&&!action)return respond(await detail(u,id));if(method==='POST'&&action==='action')return respond(await changeVehicle(u,id,await body(req)));if(method==='POST'&&action==='stage-override')return respond(await overrideStages(u,id,await body(req)));if(method==='POST'&&action==='check')return respond(await checkTask(u,id,await body(req)));if(method==='POST'&&action==='findings')return respond(await finding(u,id,await body(req)))}
  m=path.match(/^\/findings\/([0-9a-f-]+)\/accept$/);if(m&&method==='POST'){allow(u,'support');return respond(await tx(async c=>{const [f]=await query(c,"UPDATE findings SET status='accepted' WHERE id=$1 AND kind='support' AND status='open' RETURNING *",[m[1]]);if(!f)fail(404,'NOT_FOUND');const v=await access(c,u,f.vehicle_id,true);await event(c,u,v,'support_accepted','',['leader','manager']);return f}))}
  m=path.match(/^\/attachments\/([0-9a-f-]+)$/);if(m&&method==='GET'){const [f]=await query(pool,'SELECT a.*,f.vehicle_id FROM attachments a JOIN findings f ON f.id=a.finding_id WHERE a.id=$1',[m[1]]);if(!f)fail(404,'NOT_FOUND');await access(pool,u,f.vehicle_id);return respond({data:f.data,mime:f.mime,filename:f.filename})}
  if(path==='/notifications'&&method==='GET')return respond(await query(pool,'SELECT * FROM notifications WHERE employee_id=$1 ORDER BY created_at DESC LIMIT 200',[u.id]));
