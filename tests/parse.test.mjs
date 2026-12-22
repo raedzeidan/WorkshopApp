@@ -226,3 +226,22 @@ test('QC choices follow waiting flag, findings are private to non-QC, and state 
  assert.match(ui,/Accordion key=\{e.id\}/);
  for(const status of ['received','workshop','assigned','in_progress','leader_review','quality','washing','ready','delivered','additional-work'])assert.ok(css.includes('.status.'+status),status);
 });
+
+test('workshop managers can report additional work throughout the active workflow',async()=>{
+ const {canAddAdditionalWork}=await import('../src/review-policy.js');
+ const {readFile}=await import('node:fs/promises');
+ const ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
+ const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8');
+ for(const stage of ['received','workshop','assigned','in_progress','leader_review','quality','washing','ready'])assert.equal(canAddAdditionalWork('manager',stage),true);
+ for(const stage of ['delivered','archived'])assert.equal(canAddAdditionalWork('manager',stage),false);
+ for(const role of ['advisor','leader','supervisor','quality','support','washing','admin'])assert.equal(canAddAdditionalWork(role,'in_progress'),false);
+ assert.equal(canAddAdditionalWork('technician','assigned'),true);
+ assert.equal(canAddAdditionalWork('technician','in_progress'),true);
+ assert.equal(canAddAdditionalWork('technician','ready'),false);
+ assert.match(ui,/canAddAdditionalWork\(user.role,status\)&&!finding/);
+ assert.match(ui,/Fn\('finding'\)/);
+ assert.match(ui,/await api\('\/vehicles\/'\+v.id\+'\/findings','POST',\{kind:finding,note,files\}\)/);
+ const endpoint=server.slice(server.indexOf('async function finding(u,id,b)'),server.indexOf('// Deactivation'));
+ assert.match(endpoint,/allow\(u,'technician','leader','supervisor','manager','support'\)/);
+ assert.match(endpoint,/await findingNotice\(c,u,v,'finding'/);
+});
