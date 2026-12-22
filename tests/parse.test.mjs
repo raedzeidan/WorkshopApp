@@ -209,7 +209,7 @@ test('QC choices follow waiting flag, findings are private to non-QC, and state 
  assert.match(ui,/ab\(v.waiting\?'release':'sendToWash','release',\{note,expected_waiting:v.waiting\}\)/);
  assert.match(server,/expected_waiting!==v.waiting/);
  assert.match(server,/if\(v.waiting\)result='ready'/);
- assert.match(server,/findings=u.role==='quality'\?\[\]/);
+ assert.match(server,/u.role==='quality'\?\[\]:query\(pool,/);
  assert.match(server,/additional_work_count/);
  assert.match(server,/if\(u.role==='quality'\)fail\(403,'FORBIDDEN'\);const \[f\]=await query\(pool,'SELECT a\.\*/);
  assert.match(ui,/aria-expanded=\{open\}/);

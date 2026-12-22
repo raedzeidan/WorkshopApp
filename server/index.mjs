@@ -1,3 +1,4 @@
+import {cleanupSelection} from '../src/cleanup-policy.js';
 import {scopeAssignments} from '../src/scope-assignment-policy.js';
 import pg from 'pg';
 import {validSubscription,vapidPublic,sendPush} from './push.mjs';
@@ -96,12 +97,52 @@ async function login(req){const b=await body(req);if(!required(b.employee_no,32)
  if(!e||!e.active||!e.valid||e.locked_until&&new Date(e.locked_until)>new Date())return {error:'INVALID_LOGIN',status:401};
  const token=randomBytes(32).toString('hex');await query(c,"INSERT INTO sessions(token_hash,employee_id,expires_at) VALUES($1,$2,'infinity'::timestamptz)",[sha(token),e.id]);await query(c,'UPDATE login_limits SET attempts=0 WHERE key=$1',[limitKey]);delete e.pin_hash;delete e.valid;delete e.locked_until;return {token,user:e};
  });if(result.error)fail(result.status,result.error);return result}
+// The preview and deletion use the same cutoff; require a fresh count and explicit confirmation.
+async function cleanupVehicles(u,b,preview){
+ allow(u,'admin');
+ const selection=cleanupSelection(b);if(!selection)fail(400,'INVALID_INPUT');
+ const cutoff=selection.before;
+ const predicate="($1::date IS NULL OR created_at < ($1::date::timestamp AT TIME ZONE 'Asia/Amman'))";
+ if(preview){const [r]=await query(pool,'SELECT count(*)::int AS count FROM vehicles WHERE '+predicate,[cutoff]);return r}
+ if(b.confirm!==true||!Number.isInteger(b.expected_count)||b.expected_count<0)fail(400,'INVALID_INPUT');
+ return tx(async c=>{
+  await query(c,'LOCK TABLE vehicles IN SHARE ROW EXCLUSIVE MODE');
+  const rows=await query(c,'SELECT id FROM vehicles WHERE '+predicate+' ORDER BY id FOR UPDATE',[cutoff]);
+  if(rows.length!==b.expected_count)fail(409,'CLEANUP_CHANGED');
+  const ids=rows.map(v=>v.id);
+  if(!ids.length)return {deleted:0};
+  await query(c,'DELETE FROM attachments WHERE finding_id IN (SELECT id FROM findings WHERE vehicle_id=ANY($1::uuid[]))',[ids]);
+  for(const table of ['notifications','vehicle_events','vehicle_images','work_items','assignments','findings']){
+   await query(c,'DELETE FROM '+table+' WHERE vehicle_id=ANY($1::uuid[])',[ids]);
+  }
+  const deleted=await query(c,'DELETE FROM vehicles WHERE id=ANY($1::uuid[]) RETURNING id',[ids]);
+  return {deleted:deleted.length};
+ });
+}
 async function listVehicles(u){
  const filter=u.role==='advisor'?" AND (v.advisor_id=$1 OR EXISTS(SELECT 1 FROM employees e WHERE e.id=v.advisor_id AND e.role='manager'))":u.role==='technician'?' AND EXISTS(SELECT 1 FROM assignments a WHERE a.vehicle_id=v.id AND a.employee_id=$1 AND a.withdrawn_at IS NULL)':'';
  if(!allowedScope(u)&&!['advisor','technician','admin'].includes(u.role))return [];
  return query(pool,`SELECT v.*, ${u.role==='quality'?'0':'(SELECT count(*)::int FROM findings f WHERE f.vehicle_id=v.id AND f.kind=\'finding\')'} AS additional_work_count, (SELECT count(*)::int FROM work_items w WHERE w.vehicle_id=v.id) AS total_tasks,(SELECT count(*)::int FROM work_items w WHERE w.vehicle_id=v.id AND completed_at IS NOT NULL) AS done_tasks FROM vehicles v WHERE v.status<>'archived'${filter} ORDER BY v.updated_at DESC LIMIT 300`,filter?[u.id]:[]);
 }
-async function detail(u,id){const v=await access(pool,u,id,false,true);const supporting_images=await query(pool,'SELECT id,mime,filename FROM vehicle_images WHERE vehicle_id=$1 ORDER BY created_at',[id]);if(u.role==='admin'){const [count]=await query(pool,"SELECT count(*)::int AS n FROM findings WHERE vehicle_id=$1 AND kind='finding'",[id]);v.additional_work_count=count.n;const timeline=await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]);return {vehicle:v,supporting_images,timeline,work:[],assignments:[],findings:[],can_review_findings:false}}const work=await query(pool,'SELECT * FROM work_items WHERE vehicle_id=$1 ORDER BY id',[id]);const assignments=await query(pool,'SELECT a.*,e.name FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1 AND a.withdrawn_at IS NULL',[id]);const findings=u.role==='quality'?[]:await query(pool,`SELECT f.*,e.name,(SELECT name FROM employees WHERE id=f.reviewed_by) AS reviewer_name,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'mime',a.mime,'filename',a.filename)) FROM attachments a WHERE a.finding_id=f.id),'[]') attachments FROM findings f JOIN employees e ON e.id=f.author_id WHERE f.vehicle_id=$1 ORDER BY f.created_at DESC`,[id]);v.additional_work_count=findings.filter(f=>f.kind==='finding').length;const timeline=['advisor','manager'].includes(u.role)?await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]):[];return {vehicle:v,supporting_images,work,assignments,findings,timeline,can_review_findings:false}}
+async function detail(u,id){
+ const v=await access(pool,u,id,false,true);
+ const images=query(pool,'SELECT id,mime,filename FROM vehicle_images WHERE vehicle_id=$1 ORDER BY created_at',[id]);
+ const history=()=>query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]);
+ if(u.role==='admin'){
+  const [supporting_images,[count],timeline]=await Promise.all([images,query(pool,"SELECT count(*)::int AS n FROM findings WHERE vehicle_id=$1 AND kind='finding'",[id]),history()]);
+  v.additional_work_count=count.n;return {vehicle:v,supporting_images,timeline,work:[],assignments:[],findings:[],can_review_findings:false};
+ }
+ const [supporting_images,work,assignments,findings,timeline]=await Promise.all([
+  images,
+  query(pool,'SELECT * FROM work_items WHERE vehicle_id=$1 ORDER BY id',[id]),
+  query(pool,'SELECT a.*,e.name FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1 AND a.withdrawn_at IS NULL',[id]),
+  u.role==='quality'?[]:query(pool,`SELECT f.*,e.name,(SELECT name FROM employees WHERE id=f.reviewed_by) AS reviewer_name,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'mime',a.mime,'filename',a.filename)) FROM attachments a WHERE a.finding_id=f.id),'[]') attachments FROM findings f JOIN employees e ON e.id=f.author_id WHERE f.vehicle_id=$1 ORDER BY f.created_at DESC`,[id]),
+  ['advisor','manager'].includes(u.role)?history():[]
+ ]);
+ v.additional_work_count=findings.filter(f=>f.kind==='finding').length;
+ return {vehicle:v,supporting_images,work,assignments,findings,timeline,can_review_findings:false};
+}
+function listNotifications(u){return query(pool,"SELECT * FROM notifications WHERE employee_id=$1"+(u.role==='quality'?" AND event NOT IN ('finding','finding_reviewed','support','support_accepted')":"")+" ORDER BY created_at DESC LIMIT 200",[u.id])}
 function validImage(file){return file&&required(file.name,128)&&/^image\/(jpeg|png|webp)$/.test(file.mime)&&required(file.data,2_100_000)&&file.data.startsWith('data:'+file.mime+';base64,')&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(file.data)}
 async function createVehicle(u,b){allow(u,'advisor','manager');if(!/^SO\d{6}$/.test(b.order_number)||!Number.isInteger(Number(b.mileage))||Number(b.mileage)<0||!brands.includes(b.make)||!required(b.model,120)||!required(b.license,32)||!required(b.vin,32)||!Array.isArray(b.scope)||!b.scope.length||b.scope.length>100||b.scope.some(s=>!required(s,500)))fail(400,'INVALID_INPUT');
  const images=b.supporting_images??[];if(!Array.isArray(images)||images.length>4||!images.every(validImage))fail(400,'INVALID_FILE');
@@ -254,6 +295,9 @@ async function route(req){
  if(path==='/review-delegation'&&method==='POST')return respond(await setReviewDelegation(u,await body(req)));
  let reviewMatch=path.match(/^\/findings\/([0-9a-f-]+)\/review$/);
  if(reviewMatch&&method==='POST')fail(409,'INVALID_STATE');
+ if(path==='/admin/vehicle-cleanup/preview'&&method==='POST')return respond(await cleanupVehicles(u,await body(req),true));
+ if(path==='/admin/vehicle-cleanup'&&method==='POST')return respond(await cleanupVehicles(u,await body(req),false));
+ if(path==='/dashboard'&&method==='GET'){const [vehicles,notifications]=await Promise.all([listVehicles(u),listNotifications(u)]);return respond({vehicles,notifications})}
  if(path==='/vehicles'&&method==='GET')return respond(await listVehicles(u));
  if(path==='/vehicles'&&method==='POST')return respond(await createVehicle(u,await body(req)),201);
  m=path.match(/^\/vehicles\/([0-9a-f-]+)(?:\/(action|check|findings|stage-override))?$/);
@@ -261,7 +305,7 @@ async function route(req){
  m=path.match(/^\/findings\/([0-9a-f-]+)\/accept$/);if(m&&method==='POST'){allow(u,'support');return respond(await tx(async c=>{const [f]=await query(c,"UPDATE findings SET status='accepted' WHERE id=$1 AND kind='support' AND status='open' RETURNING *",[m[1]]);if(!f)fail(404,'NOT_FOUND');const v=await access(c,u,f.vehicle_id,true);await event(c,u,v,'support_accepted','',['leader','manager']);return f}))}
  m=path.match(/^\/vehicle-images\/([0-9a-f-]+)$/);if(m&&method==='GET'){const [f]=await query(pool,'SELECT * FROM vehicle_images WHERE id=$1',[m[1]]);if(!f)fail(404,'NOT_FOUND');await access(pool,u,f.vehicle_id,false,true);return respond({data:f.data,mime:f.mime,filename:f.filename})}
  m=path.match(/^\/attachments\/([0-9a-f-]+)$/);if(m&&method==='GET'){if(u.role==='quality')fail(403,'FORBIDDEN');const [f]=await query(pool,'SELECT a.*,f.vehicle_id FROM attachments a JOIN findings f ON f.id=a.finding_id WHERE a.id=$1',[m[1]]);if(!f)fail(404,'NOT_FOUND');await access(pool,u,f.vehicle_id);return respond({data:f.data,mime:f.mime,filename:f.filename})}
- if(path==='/notifications'&&method==='GET')return respond(await query(pool,"SELECT * FROM notifications WHERE employee_id=$1"+(u.role==='quality'?" AND event NOT IN ('finding','finding_reviewed','support','support_accepted')":"")+" ORDER BY created_at DESC LIMIT 200",[u.id]));
+ if(path==='/notifications'&&method==='GET')return respond(await listNotifications(u));
  if(path==='/notifications/read'&&method==='POST'){await query(pool,'UPDATE notifications SET read_at=now() WHERE employee_id=$1 AND read_at IS NULL',[u.id]);return respond({ok:true})}
  if(path==='/appointments'&&method==='GET')return respond(await query(pool,"SELECT day::text,brand,count FROM appointments WHERE day BETWEEN (now() AT TIME ZONE 'Asia/Amman')::date AND (now() AT TIME ZONE 'Asia/Amman')::date+1 ORDER BY day,brand"));
  if(path==='/appointments'&&method==='POST'){

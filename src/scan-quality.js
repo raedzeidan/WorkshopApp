@@ -13,3 +13,19 @@ export function selectReading(candidates,{minimum=78}={}){
  const targetedConflict=groupsSorted.slice(1).some(group=>group.some(c=>c.targeted));
  return {value:winner.value,review:targetedConflict||groups.size>1&&independent<2||Math.max(...best.map(c=>c.confidence||0))<minimum};
 }
+
+// Only skip a redundant original-frame read when two independent complete
+// high-confidence passes agree on every field and the numbered work rows.
+export function cleanScanAgreement(passes){
+ const fields=['order_number','vin','make','model','license','mileage'];
+ const signature=p=>{
+  if(!fields.every(k=>p.output?.[k]))return null;
+  const rows=p.rows;
+  const anchors=p.geometry?.table?.anchors;
+  if(!rows?.size||!anchors?.length||rows.size!==anchors.length)return null;
+  return JSON.stringify([fields.map(k=>normalize(p.output[k])),[...rows.entries()].sort((a,b)=>String(a[0]).localeCompare(String(b[0]))).map(([k,v])=>[k,normalize(v)])]);
+ };
+ const seen=new Set();
+ for(const p of passes){const sig=signature(p);if(!sig)continue;if(seen.has(sig))return true;seen.add(sig)}
+ return false;
+}

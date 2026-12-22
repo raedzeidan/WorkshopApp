@@ -9,7 +9,7 @@ import {en,ar,roleLabel,statusLabel,eventLabel} from './i18n.js';
 import {api,brands,roles,eventTypes,colors,localDay,parseOrder,mergeOrder,getSession,saveSession,clearSession} from './api.js';
 import './style.css';
 import {InstallApp,OfflineBanner,registerPwa,PushSettings,syncPush} from './pwa.jsx';
-import {scanJobCard} from './scan.js';
+import {scanJobCard,warmScanner} from './scan.js';
 const initialLang=localStorage.getItem('workshop-language')||'en';
 const dateFmt=(d,lang)=>d?new Intl.DateTimeFormat(lang==='ar'?'ar-JO':'en-GB',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Amman',numberingSystem:'latn'}).format(new Date(d)):'—';
 const emptyForm={order_number:'',mileage:'',make:'Audi',model:'',license:'',vin:'',waiting:false,scope:['']};
@@ -28,19 +28,52 @@ function AttachmentPreview({a,t,onOpen,endpoint="/attachments/"}){
 }
 function App(){
  const [lang,L]=useState(initialLang),[user,U]=useState(null),[check,C]=useState(true),[page,P]=useState('home'),[jobs,J]=useState([]),[selected,S]=useState(null),[detail,D]=useState(null),[notifs,N]=useState([]),[error,E]=useState(''),[busy,B]=useState(false),[filter,F]=useState('all'),[search,Q]=useState(''),[notice,M]=useState('');
+ const dashboardVersion=useRef(0),detailVersion=useRef(0),dashboardPending=useRef(null);
  const t=k=>(lang==='ar'?ar:en)[k]||en[k]||k; const role=k=>t(roleLabel[k]||k);const stat=k=>t(statusLabel[k]||k);const ev=k=>t(eventLabel[k]||k);
  const notify=key=>{M(t(key));setTimeout(()=>M(''),3000)};
  useEffect(()=>{localStorage.setItem('workshop-language',lang);document.documentElement.lang=lang;document.documentElement.dir=lang==='ar'?'rtl':'ltr'},[lang]);
- useEffect(()=>{const logout=()=>{U(null);P('home');D(null);J([]);N([])};window.addEventListener('workshop-logout',logout);if(getSession())api('/me').then(U).catch(e=>{if(getSession())E(e instanceof TypeError?'offline':e.message)}).finally(()=>C(false));else C(false);return()=>window.removeEventListener('workshop-logout',logout)},[]);
+ useEffect(()=>{const logout=()=>{dashboardVersion.current++;detailVersion.current++;dashboardPending.current=null;U(null);P('home');S(null);D(null);J([]);N([])};window.addEventListener('workshop-logout',logout);if(getSession())api('/me').then(U).catch(e=>{if(getSession())E(e instanceof TypeError?'offline':e.message)}).finally(()=>C(false));else C(false);return()=>window.removeEventListener('workshop-logout',logout)},[]);
  useEffect(()=>{if(user?.id)syncPush(api,lang)},[user?.id,lang]);
- useEffect(()=>{if(!user)return;const open=()=>{P('notifications');S(null);D(null)};const handler=e=>{if(e.data?.type==='workshop-open-notifications')open()};navigator.serviceWorker?.addEventListener('message',handler);if(new URLSearchParams(location.search).get('notifications')==='1'){open();history.replaceState(null,'',location.pathname)}return()=>navigator.serviceWorker?.removeEventListener('message',handler)},[user?.id]);
- const refresh=async()=>{if(!user)return;try{const [j,n]=await Promise.all([api('/vehicles'),api('/notifications')]);J(j);N(n);}catch(e){E(e.message)}};
- useEffect(()=>{if(!user)return;refresh();const timer=setInterval(()=>{refresh();if(selected&&page==='detail')api('/vehicles/'+selected).then(D).catch(()=>{})},15000);return()=>clearInterval(timer)},[user?.id,selected,page]);
+ useEffect(()=>{if(!user)return;const open=()=>{detailVersion.current++;P('notifications');S(null);D(null)};const handler=e=>{if(e.data?.type==='workshop-open-notifications')open()};navigator.serviceWorker?.addEventListener('message',handler);if(new URLSearchParams(location.search).get('notifications')==='1'){open();history.replaceState(null,'',location.pathname)}return()=>navigator.serviceWorker?.removeEventListener('message',handler)},[user?.id]);
+ // A single dashboard request, independent of page navigation. Pause polling
+ // in the background and reject out-of-order responses (including after cleanup).
+ const refresh=async(force=true)=>{
+  if(!user)return;
+  const token=getSession();
+  if(!force&&dashboardPending.current)return dashboardPending.current;
+  const version=++dashboardVersion.current;
+  const pending=api('/dashboard').then(({vehicles,notifications})=>{
+   if(getSession()===token&&dashboardVersion.current===version){J(vehicles);N(notifications)}
+  }).catch(e=>{if(getSession()===token&&dashboardVersion.current===version)E(e.message)});
+  dashboardPending.current=pending;
+  try{await pending}finally{if(dashboardPending.current===pending)dashboardPending.current=null}
+ };
+ useEffect(()=>{
+  if(!user)return;
+  const poll=()=>{if(!document.hidden)refresh(false)};
+  refresh();const timer=setInterval(poll,15000);document.addEventListener('visibilitychange',poll);
+  return()=>{clearInterval(timer);document.removeEventListener('visibilitychange',poll);dashboardVersion.current++;dashboardPending.current=null};
+ },[user?.id]);
+ const loadDetail=async(id,{quiet=false}={})=>{
+  const token=getSession(),version=++detailVersion.current;
+  try{const data=await api('/vehicles/'+id);if(getSession()===token&&detailVersion.current===version)D(data)}
+  catch(e){if(getSession()===token&&detailVersion.current===version){
+   if(e.message==='NOT_FOUND'||e.message==='FORBIDDEN'){P('jobs');S(null);D(null);refresh();if(!quiet)E(e.message)}
+   else if(!quiet){E(e.message);P('jobs');S(null);D(null)}
+  }}
+ };
+ useEffect(()=>{
+  if(!user||!selected||page!=='detail')return;
+  let pending=false;
+  const poll=async()=>{if(!document.hidden&&!pending){pending=true;try{await loadDetail(selected,{quiet:true})}finally{pending=false}}};
+  const timer=setInterval(poll,15000);
+  return()=>clearInterval(timer);
+ },[user?.id,selected,page]);
  const run=async(fn)=>{B(true);E('');try{return await fn()}catch(e){E(e instanceof TypeError?'offline':e.message);return null}finally{B(false)}};
  useEffect(()=>{document.querySelector('.content')?.scrollTo(0,0)},[page,selected]);
- const go=p=>{E('');P(p);if(p!=='detail'){S(null);D(null)}};
- const show=async id=>{S(id);P('detail');D(null);await run(async()=>D(await api('/vehicles/'+id)))};
- const sync=async()=>{await refresh();if(selected)D(await api('/vehicles/'+selected))};
+ const go=p=>{detailVersion.current++;E('');P(p);if(p!=='detail'){S(null);D(null)}};
+ const show=async id=>{E('');S(id);P('detail');D(null);await loadDetail(id)};
+ const sync=async()=>{await Promise.all([refresh(),selected?loadDetail(selected):Promise.resolve()])};
  const action=async(a,extra={})=>run(async()=>{await api('/vehicles/'+selected+'/action','POST',{action:a,...extra});if(a==='archive')go('home');else await sync();if(a==='archive')await refresh();return true});
  const sign=async(e)=>{e.preventDefault();let b=Object.fromEntries(new FormData(e.target));await run(async()=>{const d=await api('/login','POST',b);saveSession(d.token);U(d.user);P('home')})};
  const primary=colors[user?.brand]||colors.Audi;
@@ -54,17 +87,18 @@ function App(){
  const counts={new:jobs.filter(v=>v.status==='received').length,in_progress:jobs.filter(v=>['assigned','in_progress','quality','workshop'].includes(v.status)).length,ready:jobs.filter(v=>v.status==='ready').length,delivered:jobs.filter(v=>v.status==='delivered').length};
  return <div className="app" style={{'--primary':primary,'--on-primary':user.brand==='Skoda'?'#111111':'#fff'}}><header className="header"><div><b className="brand-title">{user.brand==='Skoda'?'Škoda':user.brand} | {t('workshop')}</b><small>{user.name} · {role(user.role)}</small></div><div className="header-actions"><button className="icon-button" onClick={()=>go('notifications')} aria-label={t('notifications')}><Bell size={21}/>{notifs.some(n=>!n.read_at)&&<i/>}</button></div></header><main className="content"><OfflineBanner lang={lang}/>
  {error&&<div className="error" role="alert"><AlertCircle size={18}/><span>{t(error)}</span><button onClick={()=>E('')}>×</button></div>}{notice&&<div className="success">{notice}</div>}
- {(page==='home'||page==='jobs')&&(user.role==='admin'&&page==='home'?<Admin t={t} role={role} run={run} notify={notify} user={user} updateUser={U} busy={busy}/>:<>{head(user.role==='admin'?'allVehicles':isOne(user,'manager','supervisor')?'overview':user.role==='advisor'?'myVehicles':user.role==='technician'?'assignedJobs':user.role==='support'?'openSupport':'queue')}<div className="overview-panel"><div className="overview-label"><CarFront size={18}/><b>{t('today')} · {jobs.length} {t('vehicleCount')}</b></div><div className="metrics">{Object.entries(counts).map(([k,v])=><div key={k}><strong>{v}</strong><small>{t(({in_progress:'inProgress',new:'newVehicleStatus',ready:'readyCount',delivered:'deliveredCount'})[k])}</small></div>)}</div></div>{isOne(user,'advisor','manager')&&btn('addVehicle' ,()=>go('intake'),'primary',Camera)}<div className="search"><Search size={18}/><input value={search} onChange={e=>Q(e.target.value)} placeholder={t('search')}/><button className="bare" aria-label={t('reload')} onClick={refresh}><RefreshCw size={17}/></button></div><div className="filter"><select value={filter} onChange={e=>F(e.target.value)}>{['all','received','workshop','assigned','in_progress','quality','washing','ready','delivered',...(user.role!=='quality'?['additional-work']:[])].map(s=><option key={s} value={s}>{s==='all'?t('all'):s==='additional-work'?t('additionalWork'):stat(s)}</option>)}</select><small>{t('sort')}</small></div><div className="cards">{allVisible.length?allVisible.map(card):<div className="empty"><CarFront size={36}/><p>{t('empty')}</p></div>}</div></>)}
- {page==='intake'&&<Intake t={t} run={run} setError={E} onSave={async b=>{await run(async()=>{const v=await api('/vehicles','POST',b);await refresh();await show(v.id)})}}/>}
+ {(page==='home'||page==='jobs')&&(user.role==='admin'&&page==='home'?<Admin t={t} role={role} run={run} notify={notify} user={user} updateUser={U} busy={busy} refresh={refresh}/>:<>{head(user.role==='admin'?'allVehicles':isOne(user,'manager','supervisor')?'overview':user.role==='advisor'?'myVehicles':user.role==='technician'?'assignedJobs':user.role==='support'?'openSupport':'queue')}<div className="overview-panel"><div className="overview-label"><CarFront size={18}/><b>{t('today')} · {jobs.length} {t('vehicleCount')}</b></div><div className="metrics">{Object.entries(counts).map(([k,v])=><div key={k}><strong>{v}</strong><small>{t(({in_progress:'inProgress',new:'newVehicleStatus',ready:'readyCount',delivered:'deliveredCount'})[k])}</small></div>)}</div></div>{isOne(user,'advisor','manager')&&btn('addVehicle' ,()=>go('intake'),'primary',Camera)}<div className="search"><Search size={18}/><input value={search} onChange={e=>Q(e.target.value)} placeholder={t('search')}/><button className="bare" aria-label={t('reload')} onClick={refresh}><RefreshCw size={17}/></button></div><div className="filter"><select value={filter} onChange={e=>F(e.target.value)}>{['all','received','workshop','assigned','in_progress','quality','washing','ready','delivered',...(user.role!=='quality'?['additional-work']:[])].map(s=><option key={s} value={s}>{s==='all'?t('all'):s==='additional-work'?t('additionalWork'):stat(s)}</option>)}</select><small>{t('sort')}</small></div><div className="cards">{allVisible.length?allVisible.map(card):<div className="empty"><CarFront size={36}/><p>{t('empty')}</p></div>}</div></>)}
+ {page==='intake'&&<Intake t={t} run={run} setError={E} onSave={async b=>{await run(async()=>{const v=await api('/vehicles','POST',b);await Promise.all([refresh(),show(v.id)])})}}/>}
  {page==='detail'&&(!detail?<div className="empty">{t('loading')}</div>:user.role==='admin'?<AdminVehicle detail={detail} t={t} stat={stat} ev={ev} lang={lang} run={run} sync={sync} busy={busy} back={back} notify={notify}/>:<Job detail={detail} user={user} t={t} stat={stat} ev={ev} lang={lang} run={run} action={action} sync={sync} setError={E} busy={busy} back={back} notify={notify}/>)}
 
  {page==='appointments'&&<Appointments t={t} lang={lang} user={user} run={run} notify={notify}/>}
  {page==='notifications'&&<>{head('notifications')}{btn('markRead',()=>run(async()=>{await api('/notifications/read','POST',{});await refresh()}),'secondary')}<div className="list">{notifs.length?notifs.map(n=><button key={n.id} className={'notice '+(!n.read_at?'unread':'')} onClick={()=>n.vehicle_id?show(n.vehicle_id):go('appointments')}><b>{ev(n.event)}</b><small>{formatEventDetail(n.event,n.detail,stat)}</small><small>{dateFmt(n.created_at,lang)}</small></button>):<p className="empty">{t('noNotifications')}</p>}</div></>}
- {page==='profile'&&<Profile user={user} t={t} lang={lang} L={L} run={run} notify={notify} refresh={refresh} update={U} logout={()=>run(async()=>{await api('/logout','POST',{});clearSession();U(null);P('home')})}/>}
+ {page==='profile'&&<Profile user={user} t={t} lang={lang} L={L} run={run} notify={notify} refresh={refresh} update={U} logout={()=>run(async()=>{await api('/logout','POST',{});clearSession();window.dispatchEvent(new Event('workshop-logout'))})}/>}
  </main><nav className="nav">{[['home',Home],['jobs',BriefcaseBusiness],['appointments',CalendarDays],['profile',UserRound]].map(([k,I])=><button key={k} className={page===k?'active':''} onClick={()=>go(k)}><I size={23}/><span>{t(k)}</span></button>)}</nav></div>
 }
 function Intake({t,run,setError,onSave}){
  const [f,S]=useState({...emptyForm,scope:['']}),[scanning,A]=useState(false),[scanResult,SR]=useState(null),[images,SI]=useState([]),[preparing,SP]=useState(false);const update=(k,v)=>S(o=>({...o,[k]:v}));
+ useEffect(()=>{warmScanner().catch(()=>{})},[]);
  const addImages=async e=>{const chosen=Array.from(e.target.files).slice(0,4-images.length);e.target.value='';SP(true);try{const results=[];for(const file of chosen)results.push(await prepareAttachment(file,{imageOnly:true}));SI(old=>[...old,...results].slice(0,4))}catch(err){setError(err.message==='fileTooBig'?'fileTooBig':'INVALID_FILE')}finally{SP(false)}};
  const scan=async e=>{const file=e.target.files?.[0];if(!file)return;e.target.value='';A(true);SR(null);setError('');try{const out=await scanJobCard(file);SR(out);const {reviewFields,...values}=out;S(o=>({...o,...values,make:values.make||o.make,scope:values.scope.length?values.scope:['']}))}catch{setError('scanError')}finally{A(false)}};
  return <><h1>{t('scan')}</h1><p className="muted">{t('scanHelp')}</p><label className="scan-box"><Camera size={38}/><b>{scanning?t('scanning'):t('capture')}</b><input type="file" accept="image/*" capture="environment" onChange={scan} disabled={scanning}/></label><h2>{t('confirm')}</h2>{scanResult&&<div className="panel scan-review"><b>{t('scanReview')}</b><small>{['order_number','mileage','make','model','license','vin','scope'].filter(k=>Array.isArray(scanResult[k])?!scanResult[k].length:!scanResult[k]).map(k=>t(k)).join(' · ')||t('scanAll')}</small>{scanResult.reviewFields?.length>0&&<small className="scan-warning" role="status"><b>{t('scanUncertain')}</b> {scanResult.reviewFields.map(k=>t(k)).join(' · ')}</small>}</div>}<form onSubmit={e=>{e.preventDefault();if(!preparing)onSave({...f,order_number:f.order_number.toUpperCase(),scope:f.scope.filter(s=>s.trim()),mileage:Number(f.mileage),supporting_images:images})}}>{['order_number','mileage','make','model','license','vin'].map(k=><label key={k} className={scanResult?.reviewFields?.includes(k)?'scan-field-review':undefined}>{t(k)}{k==='make'?<select value={f[k]} onChange={e=>update(k,e.target.value)}>{brands.map(b=><option key={b}>{b}</option>)}</select>:<input required dir={['order_number','vin','license','mileage'].includes(k)?'ltr':undefined} value={f[k]} onChange={e=>update(k,e.target.value)} type={k==='mileage'?'number':'text'} min={k==='mileage'?0:undefined} pattern={k==='order_number'?'[Ss][Oo][0-9]{6}':undefined} placeholder={k==='order_number'?'SO123456':t(k)}/>}</label>)}<Toggle label={t('waiting')} sub={t('waitingHelp')} checked={f.waiting} onChange={v=>update('waiting',v)}/><h2>{t('scope')}</h2><p className="muted">{t('scopeHelp')}</p>{f.scope.map((v,i)=><div className={'scope-entry'+(scanResult?.reviewFields?.includes('scope')?' scan-field-review':'')} key={i}><input required value={v} onChange={e=>update('scope',f.scope.map((s,j)=>j===i?e.target.value:s))} placeholder={t('scope')}/>{f.scope.length>1&&<button type="button" className="icon-button" onClick={()=>update('scope',f.scope.filter((_,j)=>j!==i))}><Trash2 size={18}/></button>}</div>)}<button type="button" className="btn secondary" onClick={()=>update('scope',[...f.scope,''])}><Plus size={18}/>{t('addItem')}</button><Accordion title={t('supportingImages')+' ('+images.length+')'} sub={t('optional')}><label className="btn secondary"><Image size={18}/>{t('photo')}<input hidden type="file" accept="image/*" multiple disabled={preparing||images.length>=4} onChange={addImages}/></label><small>{t('imageCompressionHelp')}</small>{images.map((file,i)=><div className="attachment-preview" key={i}><img className="support-photo" src={file.data} alt={file.name}/><button type="button" className="btn secondary" disabled={preparing} onClick={()=>SI(old=>old.filter((_,j)=>i!==j))}><Trash2 size={16}/>{t('removePhoto')}</button></div>)}{preparing&&<small>{t('preparingFiles')}</small>}</Accordion><button className="btn primary" disabled={scanning||preparing}>{t('sendWorkshop')}</button></form></>
@@ -157,10 +191,30 @@ const defaults=()=>({notifications:true,preferences:Object.fromEntries(eventType
 function NotificationControls({t,value,onChange}){
  return <div className="notification-controls"><h3>{t('preferences')}</h3><Toggle label={t('enableNotifications')} checked={value.notifications} onChange={v=>onChange({...value,notifications:v})}/>{value.notifications&&<><h3>{t('notificationEvents')}</h3>{eventTypes.map(k=><Toggle key={k} label={t(eventLabel[k]||k)} checked={value.preferences[k]!==false} onChange={v=>onChange({...value,preferences:{...value.preferences,[k]:v}})}/>)}</>}</div>
 }
-function Admin({t,role,run,notify,user,updateUser,busy}){
+function VehicleCleanup({t,run,notify,busy,refresh}){
+ const [mode,Mode]=useState('all'),[before,Before]=useState(localDay()),[preview,Preview]=useState(null),[deleted,Deleted]=useState(null);
+ const selection=()=>({mode,before:mode==='before'?before:null});
+ const reset=()=>{Preview(null);Deleted(null)};
+ const review=()=>run(async()=>{const data=await api('/admin/vehicle-cleanup/preview','POST',selection());Preview({...selection(),count:data.count});Deleted(null)});
+ const erase=()=>run(async()=>{
+  if(!preview||preview.count===0)return;
+  if(!window.confirm(t('cleanupFinalConfirm')+' '+preview.count+' '+t('vehicleCount')+'?'))return;
+  try{const r=await api('/admin/vehicle-cleanup','POST',{mode:preview.mode,before:preview.before,expected_count:preview.count,confirm:true});Preview(null);Deleted(r.deleted);await refresh();notify('cleanupDone')}
+  catch(e){Preview(null);throw e}
+ });
+ return <Accordion title={t('vehicleCleanup')} sub={t('cleanupAdminOnly')}>
+  <small>{t('cleanupHelp')}</small>
+  <label>{t('cleanupScope')}<select value={mode} disabled={busy} onChange={e=>{Mode(e.target.value);reset()}}><option value="all">{t('cleanupAll')}</option><option value="before">{t('cleanupBefore')}</option></select></label>
+  {mode==='before'&&<label>{t('cleanupDate')}<input dir="ltr" type="date" value={before} max={localDay()} min="2000-01-01" disabled={busy} onChange={e=>{Before(e.target.value);reset()}}/><small>{t('cleanupDateHelp')}</small></label>}
+  <button type="button" className="btn secondary" disabled={busy||mode==='before'&&!before} onClick={review}>{t('cleanupPreview')}</button>
+  {preview&&<div className="panel"><b>{preview.count} {t('vehicleCount')}</b><small>{t('cleanupWarning')}</small>{preview.count>0&&<button type="button" className="btn secondary danger" disabled={busy} onClick={erase}><Trash2 size={18}/>{t('cleanupDelete')}</button>}</div>}
+  {deleted!==null&&<small role="status">{t('cleanupDone')} · {deleted}</small>}
+ </Accordion>
+}
+function Admin({t,role,run,notify,user,updateUser,busy,refresh}){
  const [staff,S]=useState([]),[editing,E]=useState(false),[reset,R]=useState(null),[newSettings,NS]=useState(defaults),[notificationEditor,NE]=useState(null),[settings,SET]=useState(defaults),[profileEditor,PE]=useState(null),[showInactive,SI]=useState(false);
  const load=()=>api('/employees').then(S);useEffect(()=>{run(load)},[]);
- return <><h1>{t('employees')}</h1><button className="btn primary" onClick={()=>{E(!editing);NS(defaults());NE(null);R(null);PE(null)}}><Plus size={18}/>{t('newEmployee')}</button>
+ return <><h1>{t('employees')}</h1><VehicleCleanup t={t} run={run} notify={notify} busy={busy} refresh={refresh}/><button className="btn primary" onClick={()=>{E(!editing);NS(defaults());NE(null);R(null);PE(null)}}><Plus size={18}/>{t('newEmployee')}</button>
  {editing&&<form className="panel" onSubmit={e=>{e.preventDefault();const b=Object.fromEntries(new FormData(e.target));run(async()=>{await api('/employees','POST',{...b,...newSettings});E(false);await load();notify('userCreated')})}}>{['employee_no','name','role','brand','pin'].map(k=><label key={k}>{t(k)}{k==='role'||k==='brand'?<select name={k}>{(k==='role'?roles:brands).map(v=><option key={v} value={v}>{k==='role'?role(v):t(v)}</option>)}</select>:<input name={k} type={k==='pin'?'password':'text'} inputMode={k==='pin'?'numeric':undefined} pattern={k==='pin'?'[0-9]{4,12}':undefined} required/>}</label>)}<NotificationControls t={t} value={newSettings} onChange={NS}/><button className="btn primary">{t('save')}</button><button type="button" className="btn secondary" onClick={()=>E(false)}>{t('cancel')}</button></form>}
  {staff.filter(e=>e.active).map(e=><Accordion key={e.id} title={e.name} sub={e.employee_no+' · '+role(e.role)+' · '+e.brand}><small>{t('notifications')}: {t(e.notifications?'notificationsOn':'notificationsOff')}</small>
  {profileEditor?.id===e.id?<form onSubmit={x=>{x.preventDefault();const b=Object.fromEntries(new FormData(x.target));run(async()=>{const updated=await api('/employees/'+e.id+'/profile','PATCH',b);if(e.id===user.id)updateUser(updated);PE(null);await load();notify('employeeUpdated')})}}>

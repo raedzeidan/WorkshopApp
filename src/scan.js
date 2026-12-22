@@ -2,7 +2,7 @@ import {parseOrder,mergeOrder,normalizeModel} from './order-parser.js';
 import {wordsFromTsv,scopeRowsFromWords,scopeRowsFromText,combineScopeRows,cleanScope} from './scope-parser.js';
 import {cardGeometry,columnScope,plateFromCrop} from './card-geometry.js';
 import {estimateTextAngle,rotatedBounds} from './deskew.js';
-import {selectReading} from './scan-quality.js';
+import {selectReading,cleanScanAgreement} from './scan-quality.js';
 
 async function prep(file,enhance=false){
  const url=URL.createObjectURL(file);
@@ -66,9 +66,34 @@ function cropAligned(canvas,box,slope){
  ctx.setTransform(scale,-slope*scale,0,scale,pad-box.left*scale,pad+(-box.top+slope*canvas.width/2)*scale);
  ctx.drawImage(canvas,0,0);ctx.restore();return c;
 }
-export async function scanJobCard(file){
- const {createWorker,PSM}=await import('tesseract.js');
- const original=await prep(file),corrected=straighten(original),canvas=corrected.canvas;const worker=await createWorker('eng');
+// Initialize the OCR engine while the camera is being opened. Reuse it for
+// subsequent scans; serialize access and release memory after inactivity.
+let engine=null,idleTimer=null,scanning=false,queue=Promise.resolve();
+function releaseLater(){
+ clearTimeout(idleTimer);
+ if(!engine||scanning)return;
+ idleTimer=setTimeout(()=>{const old=engine;engine=null;old?.then(x=>x.worker.terminate()).catch(()=>{})},90000);
+}
+export function warmScanner(){
+ clearTimeout(idleTimer);
+ if(!engine){
+  const pending=import('tesseract.js').then(async({createWorker,PSM})=>({worker:await createWorker('eng'),PSM}));
+  engine=pending;
+  pending.then(()=>{if(engine===pending)releaseLater()},()=>{if(engine===pending)engine=null});
+ }else releaseLater();
+ return engine;
+}
+export function scanJobCard(file){
+ const job=queue.then(async()=>{
+  scanning=true;clearTimeout(idleTimer);
+  try{return await scanJobCardInner(file)}finally{scanning=false;releaseLater()}
+ });
+ queue=job.catch(()=>{});
+ return job;
+}
+async function scanJobCardInner(file){
+ const ready=warmScanner();
+ const original=await prep(file),corrected=straighten(original),canvas=corrected.canvas;const {worker,PSM}=await ready;
  const read=async(image,mode,base)=>{
   await worker.setParameters({tessedit_pageseg_mode:mode,preserve_interword_spaces:'1',tessedit_char_whitelist:''});
   const {data}=await worker.recognize(image,{}, {text:true,tsv:true});
@@ -89,7 +114,9 @@ export async function scanJobCard(file){
   if(!fieldsComplete()||!layoutComplete())await add(canvas,PSM.AUTO);
   // Preserve the original view as a fallback for perspective distortion or
   // details that were blurred slightly by rotation.
-  if(original!==canvas)await add(original,PSM.SPARSE_TEXT);
+  const reliable=passes.filter(p=>p.confidence>=88&&p.geometry.table&&p.geometry.plate&&p.geometry.vin);
+  const agreeing=cleanScanAgreement(reliable);
+  if(original!==canvas&&(!agreeing||Math.abs(corrected.angle)>=3))await add(original,PSM.SPARSE_TEXT);
   if(!fieldsComplete()||!layoutComplete())await add(original,PSM.SINGLE_BLOCK);
   if(!passes.length)throw new Error('OCR failed');
   const layouts=passes.filter(p=>p.geometry.table).sort((a,b)=>Number(b.image===canvas)-Number(a.image===canvas)||Number(b.image===b.base)-Number(a.image===a.base)||b.geometry.table.anchors.length-a.geometry.table.anchors.length);
@@ -153,5 +180,5 @@ export async function scanJobCard(file){
   }
   output.model=normalizeModel(output.model,output.make);
   return {...output,reviewFields:[...review]};
- }finally{await worker.terminate()}
+ }catch(e){const old=engine;engine=null;clearTimeout(idleTimer);await old?.then(x=>x.worker.terminate()).catch(()=>{});throw e}
 }
