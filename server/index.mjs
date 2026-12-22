@@ -1,6 +1,7 @@
 import {scopeAssignments} from '../src/scope-assignment-policy.js';
 import pg from 'pg';
 import {validSubscription,vapidPublic,sendPush} from './push.mjs';
+import {pushContent,testPushContent} from './push-content.mjs';
 import {appointmentEditors,appointmentDate,validAppointmentCounts} from '../src/appointment-policy.js';
 import {canOverrideStages,canTargetStage,requiresAssignment,reopenAssignments} from '../src/stage-policy.js';
 import {randomBytes,createHash} from 'node:crypto';
@@ -78,12 +79,12 @@ async function setReviewDelegation(u,b){
   return {delegation:await reviewDelegation(c)};
  });
 }
-async function dispatchPush(ids){
+async function dispatchPush(ids,stages){
  if(!ids.length||!vapidPublic())return;
- const subs=await query(pool,`SELECT DISTINCT p.endpoint,p.p256dh,p.auth,p.lang FROM push_subscriptions p JOIN employees e ON e.id=p.employee_id JOIN sessions s ON s.token_hash=p.session_hash AND s.employee_id=p.employee_id JOIN notifications n ON n.employee_id=p.employee_id WHERE n.id=ANY($1::bigint[]) AND s.expires_at>now() AND e.active AND e.notifications AND COALESCE((e.preferences->>n.event)::boolean,true) AND NOT(e.role='quality' AND n.event IN ('finding','finding_reviewed','support','support_accepted'))`,[ids]);
- await Promise.allSettled(subs.map(async sub=>{const status=await sendPush(sub,{title:'WorkshopApp',body:sub.lang==='ar'?'لديك إشعار جديد في الورشة':'You have a new workshop notification'});if(status===404||status===410)await query(pool,'DELETE FROM push_subscriptions WHERE endpoint=$1 AND p256dh=$2',[sub.endpoint,sub.p256dh])}));
+ const subs=await query(pool,`SELECT DISTINCT p.endpoint,p.p256dh,p.auth,p.lang,n.id AS notification_id,n.event,n.detail,v.license,v.order_number,v.make,v.model FROM push_subscriptions p JOIN employees e ON e.id=p.employee_id JOIN sessions s ON s.token_hash=p.session_hash AND s.employee_id=p.employee_id JOIN notifications n ON n.employee_id=p.employee_id LEFT JOIN vehicles v ON v.id=n.vehicle_id WHERE n.id=ANY($1::bigint[]) AND s.expires_at>now() AND e.active AND e.notifications AND COALESCE((e.preferences->>n.event)::boolean,true) AND NOT(e.role='quality' AND n.event IN ('finding','finding_reviewed','support','support_accepted'))`,[ids]);
+ await Promise.allSettled(subs.map(async sub=>{const status=await sendPush(sub,pushContent({...sub,status:stages.get(String(sub.notification_id))}));if(status===404||status===410)await query(pool,'DELETE FROM push_subscriptions WHERE endpoint=$1 AND p256dh=$2',[sub.endpoint,sub.p256dh])}));
 }
-async function tx(fn){const c=await pool.connect();let out,ids;c.pushIds=[];try{await c.query('BEGIN');out=await fn(c);await c.query('COMMIT');ids=c.pushIds}catch(e){await c.query('ROLLBACK');throw e}finally{delete c.pushIds;c.release()}try{await dispatchPush(ids)}catch{console.warn('push delivery unavailable')}return out}
+async function tx(fn){const c=await pool.connect();let out,ids,stages=new Map();c.pushIds=[];try{await c.query('BEGIN');out=await fn(c);ids=c.pushIds;if(ids.length){const snapshots=await query(c,'SELECT n.id,v.status FROM notifications n LEFT JOIN vehicles v ON v.id=n.vehicle_id WHERE n.id=ANY($1::bigint[])',[ids]);stages=new Map(snapshots.map(n=>[String(n.id),n.status]));}await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e}finally{delete c.pushIds;c.release()}try{await dispatchPush(ids,stages)}catch{console.warn('push delivery unavailable')}return out}
 const cors={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,PATCH,OPTIONS','Access-Control-Allow-Headers':'Content-Type,Authorization','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
 const respond=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{...cors,'Content-Type':'application/json;charset=utf-8'}});
 async function body(req){if(Number(req.headers.get('content-length')||0)>12_000_000)fail(413,'FILE_TOO_LARGE');const t=await req.text();if(t.length>12_000_000)fail(413,'FILE_TOO_LARGE');try{return JSON.parse(t)}catch{fail(400,'INVALID_INPUT')}}
@@ -236,7 +237,7 @@ async function route(req){
  }
  if(path==='/push/test'&&method==='POST'){
   if(!u.notifications)fail(403,'FORBIDDEN');const b=await body(req);const [sub]=await query(pool,'SELECT * FROM push_subscriptions WHERE endpoint=$1 AND employee_id=$2 AND session_hash=$3',[b.endpoint,u.id,sha(req.headers.get('authorization').replace(/^Bearer /,''))]);
-  if(!sub)fail(404,'NOT_FOUND');const status=await sendPush(sub,{title:'WorkshopApp',body:sub.lang==='ar'?'إشعار تجريبي':'Test notification'});if(status<200||status>=300)fail(503,'PUSH_UNAVAILABLE');return respond({ok:true});
+  if(!sub)fail(404,'NOT_FOUND');const status=await sendPush(sub,testPushContent(sub.lang));if(status<200||status>=300)fail(503,'PUSH_UNAVAILABLE');return respond({ok:true});
  }
 
  if(path==='/logout'&&method==='POST'){await query(pool,'UPDATE sessions SET expires_at=now() WHERE token_hash=$1',[sha(req.headers.get('authorization').slice(7))]);return respond({ok:true})}
