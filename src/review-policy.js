@@ -1,14 +1,7 @@
-// Delegation only transfers the additional-work review duty, no other manager privileges.
-export function canReviewAdditionalWork(user,delegation){
- return !!user&&(delegation?.delegate_id?user.role==='leader'&&user.id===delegation.delegate_id:user.role==='manager');
+// Delegation is a notification copy, not a review handoff.
+export function additionalWorkRecipients(employees,advisorId,delegation,actorId){
+ return employees.filter(e=>e.active&&e.id!==actorId&&(e.role==='manager'||e.id===advisorId||e.role==='leader'&&e.id===delegation?.delegate_id)).map(e=>e.id);
 }
-export function canSeeReviewQueue(user,delegation){
- return !!user&&(user.role==='manager'||canReviewAdditionalWork(user,delegation));
-}
-export function reviewRecipients(employees,advisorId,delegation,actorId){
- return employees.filter(e=>e.active&&e.id!==actorId&&(e.id===advisorId||canReviewAdditionalWork(e,delegation))).map(e=>e.id);
-}
-
 // Managers can record work directly at any active vehicle stage; technicians
 // retain their original assigned/in-progress creation window.
 export function canAddAdditionalWork(role,status){

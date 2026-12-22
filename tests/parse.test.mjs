@@ -140,31 +140,22 @@ test('conflicting valid OCR values are flagged; matching targeted reads outweigh
  assert.equal(selectReading([]).review,true);
 });
 
-import {canReviewAdditionalWork,canSeeReviewQueue,reviewRecipients} from '../src/review-policy.js';
-test('additional work goes only to original advisor and current reviewer, not other advisors or leaders',()=>{
+import {additionalWorkRecipients} from '../src/review-policy.js';
+test('additional work reaches manager and original advisor immediately even with delegation',()=>{
  const employees=[
   {id:'manager',role:'manager',active:true},{id:'leader1',role:'leader',active:true},{id:'leader2',role:'leader',active:true},
   {id:'sa1',role:'advisor',active:true},{id:'sa2',role:'advisor',active:true},{id:'tech',role:'technician',active:true},{id:'inactive',role:'manager',active:false}
  ];
- const delegate={delegate_id:'leader1'};
- assert.deepEqual(reviewRecipients(employees,'sa1',null,'tech'),['manager','sa1']);
- assert.deepEqual(reviewRecipients(employees,'sa1',delegate,'tech'),['leader1','sa1']);
- assert.equal(canReviewAdditionalWork(employees[0],delegate),false);
- assert.equal(canReviewAdditionalWork(employees[1],delegate),true);
- assert.equal(canReviewAdditionalWork(employees[2],delegate),false);
- assert.equal(canSeeReviewQueue(employees[0],delegate),true);
- assert.equal(canSeeReviewQueue(employees[2],delegate),false);
- assert.equal(canReviewAdditionalWork(employees[0],null),true);
- assert.equal(canReviewAdditionalWork(employees[3],null),false);
+ assert.deepEqual(additionalWorkRecipients(employees,'sa1',null,'tech'),['manager','sa1']);
+ assert.deepEqual(additionalWorkRecipients(employees,'sa1',{delegate_id:'leader1'},'tech'),['manager','leader1','sa1']);
 });
-test('review authority is enforced on backend and attachment submission awaits a committed response',async()=>{
+test('no additional work review action; attachment submission awaits committed response',async()=>{
  const {readFile}=await import('node:fs/promises');
  const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8'),ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
- assert.match(server,/allow\(u,'manager'\);\s*if\(b.delegate_id/);
- assert.match(server,/if\(!canReviewAdditionalWork\(u,delegation\)\)fail\(403/);
- assert.match(server,/\[v\.advisor_id,delegation\?\.delegate_id\]/);
- assert.match(server,/reviewed_at=now\(\),reviewed_by=\$2/);
- assert.match(ui,/await api\('\/vehicles\/'\+v.id\+'\/findings','POST',[^;]+;[\s\S]{0,180}Sent\(true\)/);
+ assert.ok(server.includes("await targetedNotice(c,v,kind,note,[v.advisor_id,delegation?.delegate_id],true,u.id)"));
+ assert.ok(!server.includes('UPDATE findings SET reviewed_at='));
+ assert.ok(!ui.includes("t('markReviewed')")&&!ui.includes("t('pendingReview')"));
+ assert.ok(ui.includes("await api('/vehicles/'+v.id+'/findings','POST',{kind:finding,note,files})"));
 });
 
 import {canOverrideStages,workflowStages,stageIndex,stageSelection,canTargetStage,requiresAssignment,reopenAssignments} from '../src/stage-policy.js';
@@ -219,7 +210,7 @@ test('QC choices follow waiting flag, findings are private to non-QC, and state 
  assert.match(server,/expected_waiting!==v.waiting/);
  assert.match(server,/if\(v.waiting\)result='ready'/);
  assert.match(server,/findings=u.role==='quality'\?\[\]/);
- assert.match(server,/pending_additional_work/);
+ assert.match(server,/additional_work_count/);
  assert.match(server,/if\(u.role==='quality'\)fail\(403,'FORBIDDEN'\);const \[f\]=await query\(pool,'SELECT a\.\*/);
  assert.match(ui,/aria-expanded=\{open\}/);
  assert.match(ui,/Accordion key=\{kind\}/);
