@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS vehicles (
 );
 CREATE TABLE IF NOT EXISTS assignments (
  vehicle_id uuid NOT NULL REFERENCES vehicles(id), employee_id uuid NOT NULL REFERENCES employees(id),
- category text NOT NULL CHECK(category IN ('electrical','mechanical','tires','recall','maintenance')),
+ category text NOT NULL CHECK(category IN ('electrical','mechanical','tires','recall','maintenance','scope')),
  completed_at timestamptz, PRIMARY KEY(vehicle_id,employee_id,category)
 );
 CREATE TABLE IF NOT EXISTS work_items (

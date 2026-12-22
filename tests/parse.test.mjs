@@ -162,7 +162,7 @@ import {canOverrideStages,workflowStages,stageIndex,stageSelection,canTargetStag
 test('manual stage correction is restricted to admin and manager and keeps an ordered workflow',()=>{
  assert.deepEqual(['admin','manager','leader','supervisor','technician','advisor','quality','washing','support'].filter(canOverrideStages),['admin','manager']);
  assert.equal(stageIndex('received'),-1);
- assert.equal(stageSelection('received',false,4,true),'quality');
+ assert.equal(stageSelection('received',false,3,true),'quality');
  assert.equal(stageSelection('delivered',false,3,false),'in_progress');
  assert.equal(stageSelection('workshop',false,0,false),'received');
  assert.equal(canTargetStage('archived',false),false);
@@ -215,7 +215,7 @@ test('QC choices follow waiting flag, findings are private to non-QC, and state 
  assert.match(ui,/aria-expanded=\{open\}/);
  assert.match(ui,/Accordion key=\{kind\}/);
  assert.match(ui,/Accordion key=\{e.id\}/);
- for(const status of ['received','workshop','assigned','in_progress','leader_review','quality','washing','ready','delivered','additional-work'])assert.ok(css.includes('.status.'+status),status);
+ for(const status of ['received','workshop','assigned','in_progress','quality','washing','ready','delivered','additional-work'])assert.ok(css.includes('.status.'+status),status);
 });
 
 test('workshop managers can report additional work throughout the active workflow',async()=>{
@@ -223,7 +223,7 @@ test('workshop managers can report additional work throughout the active workflo
  const {readFile}=await import('node:fs/promises');
  const ui=await readFile(new URL('../src/main.jsx',import.meta.url),'utf8');
  const server=await readFile(new URL('../server/index.mjs',import.meta.url),'utf8');
- for(const stage of ['received','workshop','assigned','in_progress','leader_review','quality','washing','ready'])assert.equal(canAddAdditionalWork('manager',stage),true);
+ for(const stage of ['received','workshop','assigned','in_progress','quality','washing','ready'])assert.equal(canAddAdditionalWork('manager',stage),true);
  for(const stage of ['delivered','archived'])assert.equal(canAddAdditionalWork('manager',stage),false);
  for(const role of ['advisor','leader','supervisor','quality','support','washing','admin'])assert.equal(canAddAdditionalWork(role,'in_progress'),false);
  assert.equal(canAddAdditionalWork('technician','assigned'),true);
@@ -263,4 +263,17 @@ test('web push subscription validation, encryption and VAPID signature',async()=
  const header=authorization(endpoint,privateKey),jwt=header.match(/t=([^,]+)/)[1],parts=jwt.split('.'),p=Buffer.from(vapidPublic(privateKey),'base64url');
  const key=createPublicKey({key:{kty:'EC',crv:'P-256',x:p.subarray(1,33).toString('base64url'),y:p.subarray(33).toString('base64url')},format:'jwk'});
  assert.ok(verify('sha256',Buffer.from(parts.slice(0,2).join('.')),{key,dsaEncoding:'ieee-p1363'},Buffer.from(parts[2],'base64url')));
+});
+
+test('each scope item is assigned exactly once, with multiple technicians supported',async()=>{
+ const {scopeAssignments}=await import('../src/scope-assignment-policy.js');
+ const a='11111111-1111-4111-8111-111111111111',b='22222222-2222-4222-8222-222222222222';
+ const work=[{id:'a'},{id:'b'},{id:'c'}];
+ const rows=[{id:'a',employee_id:a},{id:'b',employee_id:b},{id:'c',employee_id:a}];
+ assert.deepEqual(scopeAssignments(work,rows),rows);
+ assert.equal(scopeAssignments(work,rows.slice(0,2)),null);
+ assert.equal(scopeAssignments(work,[rows[0],rows[0],rows[2]]),null);
+ assert.equal(scopeAssignments(work,[rows[0],rows[1],{id:'foreign',employee_id:a}]),null);
+ assert.equal(scopeAssignments(work,[rows[0],rows[1],{id:'c',employee_id:''}]),null);
+ assert.equal(workflowStages().some(s=>s.status==='leader_review'),false);
 });

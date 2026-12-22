@@ -5,8 +5,7 @@ export function workflowStages(waiting=false){
   {key:'stageHandover',status:'workshop'},
   {key:'stageAssigned',status:'assigned'},
   {key:'stageStarted',status:'in_progress'},
-  {key:'stageWorkFinished',status:'leader_review'},
-  {key:'stageLeaderReviewed',status:'quality'},
+  {key:'stageWorkFinished',status:'quality'},
   {key:'stageQualityPassed',status:waiting?'ready':'washing'},
   ...(!waiting?[{key:'stageWashingDone',status:'ready'}]:[]),
   {key:'stageDelivered',status:'delivered'}

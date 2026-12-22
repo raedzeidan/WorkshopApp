@@ -70,3 +70,4 @@ input,select,textarea{font-size:16px;min-width:0;max-width:100%}
 .attachment-image img{display:block;width:100%;max-height:240px;object-fit:contain}
 .attachment-preview audio{width:100%;max-width:100%}
 .support-photo{width:100%;max-height:220px;object-fit:contain;background:#f2f3f4;border-radius:6px}
+.task-owner{display:block;color:var(--muted);margin-top:4px}.scope-assignment-row{padding:8px 0;border-bottom:1px solid #e3e5e7}

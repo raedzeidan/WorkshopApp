@@ -1,3 +1,4 @@
+import {scopeAssignments} from '../src/scope-assignment-policy.js';
 import pg from 'pg';
 import {validSubscription,vapidPublic,sendPush} from './push.mjs';
 import {appointmentEditors,appointmentDate,validAppointmentCounts} from '../src/appointment-policy.js';
@@ -8,7 +9,6 @@ const pool=new Pool({connectionString:process.env.DATABASE_URL,max:5,connectionT
 pool.on('error',()=>{});
 const roles=['admin','advisor','manager','leader','supervisor','technician','support','quality','washing'];
 const brands=['Audi','Volkswagen','Skoda','Other'];
-const cats=['electrical','mechanical','tires','recall','maintenance'];
 const sha=s=>createHash('sha256').update(s).digest('hex');
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const required=(x,n=200)=>typeof x==='string'&&x.trim().length>0&&x.length<=n;
@@ -109,9 +109,8 @@ const transitions={
  received:{handover:['leader','supervisor','manager','workshop']},
  workshop:{assign:['leader','supervisor','manager','assigned']},
  assigned:{start:['technician','in_progress']},
- in_progress:{finish:['technician','leader_review']},
- leader_review:{quality:['leader','supervisor','manager','quality'],rework:['leader','supervisor','manager','assigned']},
- quality:{release:['quality','washing'],return:['quality','leader_review']},
+ in_progress:{finish:['technician','quality']},
+ quality:{release:['quality','washing'],return:['quality','assigned']},
  washing:{washed:['washing','ready']},
  ready:{deliver:['advisor','manager','delivered']}
 };
@@ -119,10 +118,25 @@ async function changeVehicle(u,id,b){return tx(async c=>{const v=await access(c,
  if(a==='archive'){allow(u,'advisor','manager');await query(c,"UPDATE vehicles SET status='archived',updated_at=now() WHERE id=$1",[id]);await event(c,u,v,'archived','',['manager']);return {status:'archived'}}
  if(a==='waiting'){allow(u,'advisor','manager');if(['delivered','archived','ready','washing'].includes(v.status))fail(409,'INVALID_STATE');await query(c,'UPDATE vehicles SET waiting=$2,updated_at=now() WHERE id=$1',[id,!!b.waiting]);await event(c,u,v,'waiting_changed',b.waiting?'on':'off',['leader','manager']);return {status:v.status}}
  if(a==='assign'||a==='reassign'){
- allow(u,'leader','supervisor','manager');if(!['workshop','assigned','in_progress','leader_review'].includes(v.status)||!Array.isArray(b.assignments)||!b.assignments.length||b.assignments.length>30)fail(400,'INVALID_INPUT');
- for(const x of b.assignments){if(!cats.includes(x.category))fail(400,'INVALID_INPUT');const [e]=await query(c,"SELECT id FROM employees WHERE id=$1 AND role='technician' AND active FOR SHARE",[x.employee_id]);if(!e)fail(400,'INVALID_TECHNICIAN');await query(c,'INSERT INTO assignments(vehicle_id,employee_id,category) VALUES($1,$2,$3) ON CONFLICT(vehicle_id,employee_id,category) DO UPDATE SET withdrawn_at=NULL,completed_at=NULL WHERE assignments.withdrawn_at IS NOT NULL',[id,x.employee_id,x.category]);}
- if(Array.isArray(b.work_assignments))for(const x of b.work_assignments){if(!(await query(c,'SELECT 1 FROM assignments WHERE vehicle_id=$1 AND employee_id=$2 AND withdrawn_at IS NULL',[id,x.employee_id])).length)fail(400,'INVALID_TECHNICIAN');await query(c,'UPDATE work_items SET assignee_id=$3 WHERE vehicle_id=$1 AND id=$2',[id,x.id,x.employee_id]);}
- await query(c,'UPDATE vehicles SET leader_id=$2,categories=(SELECT array_agg(DISTINCT category) FROM assignments WHERE vehicle_id=$1 AND withdrawn_at IS NULL),status=$3,updated_at=now() WHERE id=$1',[id,u.id,v.status==='workshop'?'assigned':v.status]);await event(c,u,{...v,leader_id:u.id},'assigned','',['manager']);return {status:'assigned'}
+  allow(u,'leader','supervisor','manager');if(!['workshop','assigned','in_progress'].includes(v.status))fail(409,'INVALID_STATE');
+  const items=await query(c,'SELECT * FROM work_items WHERE vehicle_id=$1 ORDER BY id FOR UPDATE',[id]);
+  const selected=scopeAssignments(items,b.work_assignments);if(!selected)fail(400,'ASSIGN_ALL_SCOPE');
+  const techs=[...new Set(selected.map(x=>x.employee_id))];
+  const active=await query(c,"SELECT id FROM employees WHERE id=ANY($1::uuid[]) AND role='technician' AND active FOR SHARE",[techs]);if(active.length!==techs.length)fail(400,'INVALID_TECHNICIAN');
+  const prior=await query(c,'SELECT employee_id,bool_and(completed_at IS NOT NULL) AS done,max(completed_at) AS completed_at FROM assignments WHERE vehicle_id=$1 AND withdrawn_at IS NULL GROUP BY employee_id',[id]);
+  const byId=new Map(items.map(w=>[w.id,w]));
+  for(const x of selected)await query(c,'UPDATE work_items SET assignee_id=$3 WHERE vehicle_id=$1 AND id=$2',[id,x.id,x.employee_id]);
+  // Keep historical categories/assignments but withdraw those superseded by scope allocation.
+  await query(c,"UPDATE assignments SET withdrawn_at=now() WHERE vehicle_id=$1 AND withdrawn_at IS NULL AND (category<>'scope' OR NOT(employee_id=ANY($2::uuid[])))",[id,techs]);
+  for(const tech of techs){
+   const owned=selected.filter(x=>x.employee_id===tech).map(x=>byId.get(x.id));
+   const previous=prior.find(a=>a.employee_id===tech);
+   const finished=owned.every(w=>w.completed_at&&w.assignee_id===tech)&&previous?.done?previous.completed_at:null;
+   await query(c,"INSERT INTO assignments(vehicle_id,employee_id,category,completed_at) VALUES($1,$2,'scope',$3) ON CONFLICT(vehicle_id,employee_id,category) DO UPDATE SET withdrawn_at=NULL,completed_at=EXCLUDED.completed_at",[id,tech,finished]);
+  }
+  const next=v.status==='workshop'?'assigned':v.status;
+  await query(c,"UPDATE vehicles SET leader_id=$2,categories=ARRAY['scope']::text[],status=$3,updated_at=now() WHERE id=$1",[id,u.id,next]);
+  await event(c,u,{...v,leader_id:u.id},'assigned','',['manager']);return {status:next};
  }
  const tr=transitions[v.status]?.[a];if(!tr)fail(409,'INVALID_STATE');const next=tr.at(-1);allow(u,...tr.slice(0,-1));let result=next;
  if(a==='start'){await query(c,'UPDATE assignments SET completed_at=NULL WHERE vehicle_id=$1 AND employee_id=$2 AND withdrawn_at IS NULL',[id,u.id]);}
@@ -131,7 +145,7 @@ async function changeVehicle(u,id,b){return tx(async c=>{const v=await access(c,
  await query(c,'UPDATE assignments SET completed_at=now() WHERE vehicle_id=$1 AND employee_id=$2 AND withdrawn_at IS NULL',[id,u.id]);
  if((await query(c,'SELECT 1 FROM assignments WHERE vehicle_id=$1 AND completed_at IS NULL AND withdrawn_at IS NULL',[id])).length||(await query(c,'SELECT 1 FROM work_items WHERE vehicle_id=$1 AND completed_at IS NULL',[id])).length)result='in_progress';
  }
- if(a==='rework'){await query(c,'UPDATE assignments SET completed_at=NULL WHERE vehicle_id=$1 AND withdrawn_at IS NULL',[id]);if(!(await query(c,"SELECT 1 FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1 AND a.withdrawn_at IS NULL AND e.active AND e.role='technician' LIMIT 1",[id])).length)result='workshop';}
+ if(a==='return'){await query(c,'UPDATE assignments SET completed_at=NULL WHERE vehicle_id=$1 AND withdrawn_at IS NULL',[id]);if(!(await query(c,"SELECT 1 FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1 AND a.withdrawn_at IS NULL AND e.active AND e.role='technician' LIMIT 1",[id])).length)result='workshop';}
  if(a==='release'){if(b.expected_waiting!==undefined&&b.expected_waiting!==v.waiting)fail(409,'STAGE_CHANGED');if(v.waiting)result='ready';}
  await query(c,'UPDATE vehicles SET status=$2,updated_at=now() WHERE id=$1',[id,result]);await event(c,u,v,a,b.note?.slice(0,1000)||'',result==='quality'?['quality','manager']:result==='washing'?['washing','manager']:result==='ready'?['advisor','manager']:['leader','supervisor','manager']);return {status:result};
  })}
@@ -148,7 +162,7 @@ async function overrideStages(u,id,b){
   // Never fabricate technician checklist completion or timestamps for skipped stages.
   if(reopenAssignments(v.status,b.status,v.waiting))await query(c,'UPDATE assignments SET completed_at=NULL WHERE vehicle_id=$1 AND withdrawn_at IS NULL',[id]);
   await query(c,'UPDATE vehicles SET status=$2,updated_at=now() WHERE id=$1',[id,b.status]);
-  const rolesByStatus={received:['leader','supervisor','manager'],workshop:['leader','supervisor','manager'],assigned:['manager'],in_progress:['manager'],leader_review:['leader','manager','supervisor'],quality:['quality','manager'],washing:['washing','manager'],ready:['advisor','manager'],delivered:['manager']};
+  const rolesByStatus={received:['leader','supervisor','manager'],workshop:['leader','supervisor','manager'],assigned:['manager'],in_progress:['manager'],quality:['quality','manager'],washing:['washing','manager'],ready:['advisor','manager'],delivered:['manager']};
   await event(c,u,v,'stage_override',JSON.stringify({from:v.status,to:b.status,reason:b.reason.trim()}),rolesByStatus[b.status]);
   return {status:b.status};
  });
