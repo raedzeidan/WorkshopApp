@@ -1,4 +1,4 @@
-import {parseOrder,mergeOrder} from './order-parser.js';
+import {parseOrder,mergeOrder,normalizeModel} from './order-parser.js';
 import {wordsFromTsv,scopeRowsFromWords,scopeRowsFromText,combineScopeRows,cleanScope} from './scope-parser.js';
 import {cardGeometry,columnScope,plateFromCrop} from './card-geometry.js';
 import {estimateTextAngle,rotatedBounds} from './deskew.js';
@@ -142,8 +142,16 @@ export async function scanJobCard(file){
   }
   for(const key of ['order_number','mileage','make','model']){
    const readings=passes.filter(p=>p.output[key]).map(p=>({value:p.output[key],confidence:p.confidence||0}));
+   if(key==='model'){
+    for(const pass of passes.filter(p=>p.geometry.model).slice(0,2)){
+     const r=await readCrop(pass,pass.geometry.model,pass.geometry.fieldSlope,PSM.SINGLE_LINE);
+     const value=normalizeModel(r.text,output.make);
+     if(value&&value.length<=120&&/[A-Za-z]/.test(value)&&! /\b(?:model description|mileage|vin)\b/i.test(value))readings.push({value,confidence:r.confidence,targeted:true});
+    }
+   }
    const picked=selectReading(readings);output[key]=picked.value||'';if(picked.review)review.add(key);
   }
+  output.model=normalizeModel(output.model,output.make);
   return {...output,reviewFields:[...review]};
  }finally{await worker.terminate()}
 }

@@ -69,3 +69,4 @@ input,select,textarea{font-size:16px;min-width:0;max-width:100%}
 .attachment-image{display:block;width:100%;border:0;padding:0;background:#f3f4f5;cursor:zoom-in;border-radius:6px;overflow:hidden}
 .attachment-image img{display:block;width:100%;max-height:240px;object-fit:contain}
 .attachment-preview audio{width:100%;max-width:100%}
+.support-photo{width:100%;max-height:220px;object-fit:contain;background:#f2f3f4;border-radius:6px}

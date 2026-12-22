@@ -85,7 +85,10 @@ export function cardGeometry(words,width,height){
  }
  const mileage=words.find(w=>/^initial$/i.test(w.text)&&vin&&w.x>vin.x&&Math.abs(y(w)-y(vin))<width*.028);
  const vinRect=field(vin,mileage,/^labor$/i,.24);
- return {table,plate,vin:vinRect,slope:table?.slope??slope,fieldSlope};
+ const modelLabel=words.filter(w=>/^model$/i.test(w.text)&&words.some(d=>/^description$/i.test(d.text)&&d.x>w.x&&d.x-w.x<width*.14&&Math.abs(y(d)-y(w))<width*.018)).sort((a,b)=>b.confidence-a.confidence)[0];
+ const mileageHeader=modelLabel&&words.filter(w=>/^mileage$/i.test(w.text)&&w.x>modelLabel.x&&Math.abs(y(w)-y(modelLabel))<width*.03).sort((a,b)=>a.x-b.x)[0];
+ const model=field(modelLabel,mileageHeader,/^vin$/i,.32);
+ return {table,plate,vin:vinRect,model,slope:table?.slope??slope,fieldSlope};
 }
 export function columnScope(numberText,descriptionText,clean){
  const numbers=String(numberText||'').split(/\n/).map(s=>s.replace(/\s/g,'')).filter(Boolean);

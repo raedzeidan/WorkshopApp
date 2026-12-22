@@ -1,4 +1,5 @@
 import pg from 'pg';
+import {validSubscription,vapidPublic,sendPush} from './push.mjs';
 import {appointmentEditors,appointmentDate,validAppointmentCounts} from '../src/appointment-policy.js';
 import {canReviewAdditionalWork,canSeeReviewQueue} from '../src/review-policy.js';
 import {canOverrideStages,canTargetStage,requiresAssignment,reopenAssignments} from '../src/stage-policy.js';
@@ -13,7 +14,11 @@ const sha=s=>createHash('sha256').update(s).digest('hex');
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const required=(x,n=200)=>typeof x==='string'&&x.trim().length>0&&x.length<=n;
 const allow=(u,...r)=>{if(!r.includes(u.role))fail(403,'FORBIDDEN')};
-const query=async(c,s,p=[])=> (await c.query(s,p)).rows;
+const query=async(c,s,p=[])=> {
+ const track=Array.isArray(c.pushIds)&&/^INSERT INTO notifications\b/i.test(s.trim());
+ const rows=(await c.query(track?s+' RETURNING id':s,p)).rows;
+ if(track)c.pushIds.push(...rows.map(r=>r.id));return rows;
+};
 const notificationEvents=['received','handover','assigned','start','task_done','task_reopened','finding','finding_reviewed','stage_override','employee_assignment_withdrawn','support','support_accepted','finish','quality','return','rework','release','washed','deliver','waiting_changed','appointments_published','archived'];
 function notificationSettings(b,defaults=false){
  if(defaults&&b.notifications===undefined&&b.preferences===undefined)return {notifications:true,preferences:{}};
@@ -95,7 +100,12 @@ async function markFindingReviewed(u,id){
   await findingNotice(c,u,v,'finding_reviewed',v.order_number,delegation,f.author_id);return updated;
  });
 }
-async function tx(fn){const c=await pool.connect();try{await c.query('BEGIN');const out=await fn(c);await c.query('COMMIT');return out}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}
+async function dispatchPush(ids){
+ if(!ids.length||!vapidPublic())return;
+ const subs=await query(pool,`SELECT DISTINCT p.endpoint,p.p256dh,p.auth,p.lang FROM push_subscriptions p JOIN employees e ON e.id=p.employee_id JOIN sessions s ON s.token_hash=p.session_hash AND s.employee_id=p.employee_id JOIN notifications n ON n.employee_id=p.employee_id WHERE n.id=ANY($1::bigint[]) AND s.expires_at>now() AND e.active AND e.notifications AND COALESCE((e.preferences->>n.event)::boolean,true) AND NOT(e.role='quality' AND n.event IN ('finding','finding_reviewed','support','support_accepted'))`,[ids]);
+ await Promise.allSettled(subs.map(async sub=>{const status=await sendPush(sub,{title:'WorkshopApp',body:sub.lang==='ar'?'لديك إشعار جديد في الورشة':'You have a new workshop notification'});if(status===404||status===410)await query(pool,'DELETE FROM push_subscriptions WHERE endpoint=$1 AND p256dh=$2',[sub.endpoint,sub.p256dh])}));
+}
+async function tx(fn){const c=await pool.connect();let out,ids;c.pushIds=[];try{await c.query('BEGIN');out=await fn(c);await c.query('COMMIT');ids=c.pushIds}catch(e){await c.query('ROLLBACK');throw e}finally{delete c.pushIds;c.release()}try{await dispatchPush(ids)}catch{console.warn('push delivery unavailable')}return out}
 const cors={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,PATCH,OPTIONS','Access-Control-Allow-Headers':'Content-Type,Authorization','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
 const respond=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{...cors,'Content-Type':'application/json;charset=utf-8'}});
 async function body(req){if(Number(req.headers.get('content-length')||0)>12_000_000)fail(413,'FILE_TOO_LARGE');const t=await req.text();if(t.length>12_000_000)fail(413,'FILE_TOO_LARGE');try{return JSON.parse(t)}catch{fail(400,'INVALID_INPUT')}}
@@ -112,9 +122,11 @@ async function listVehicles(u){
  if(!allowedScope(u)&&!['advisor','technician','admin'].includes(u.role))return [];
  return query(pool,`SELECT v.*, ${u.role==='quality'?'0':'(SELECT count(*)::int FROM findings f WHERE f.vehicle_id=v.id AND f.kind=\'finding\' AND f.reviewed_at IS NULL)'} AS pending_additional_work, (SELECT count(*)::int FROM work_items w WHERE w.vehicle_id=v.id) AS total_tasks,(SELECT count(*)::int FROM work_items w WHERE w.vehicle_id=v.id AND completed_at IS NOT NULL) AS done_tasks FROM vehicles v WHERE v.status<>'archived'${filter} ORDER BY v.updated_at DESC LIMIT 300`,filter?[u.id]:[]);
 }
-async function detail(u,id){const v=await access(pool,u,id,false,true);if(u.role==='admin'){const [count]=await query(pool,"SELECT count(*)::int AS n FROM findings WHERE vehicle_id=$1 AND kind='finding' AND reviewed_at IS NULL",[id]);v.pending_additional_work=count.n;const timeline=await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]);return {vehicle:v,timeline,work:[],assignments:[],findings:[],can_review_findings:false}}const work=await query(pool,'SELECT * FROM work_items WHERE vehicle_id=$1 ORDER BY id',[id]);const assignments=await query(pool,'SELECT a.*,e.name FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1 AND a.withdrawn_at IS NULL',[id]);const delegation=await reviewDelegation(pool);const findings=u.role==='quality'?[]:await query(pool,`SELECT f.*,e.name,(SELECT name FROM employees WHERE id=f.reviewed_by) AS reviewer_name,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'mime',a.mime,'filename',a.filename)) FROM attachments a WHERE a.finding_id=f.id),'[]') attachments FROM findings f JOIN employees e ON e.id=f.author_id WHERE f.vehicle_id=$1 ORDER BY f.created_at DESC`,[id]);v.pending_additional_work=findings.filter(f=>f.kind==='finding'&&!f.reviewed_at).length;const timeline=['advisor','manager'].includes(u.role)?await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]):[];return {vehicle:v,work,assignments,findings,timeline,can_review_findings:canReviewAdditionalWork(u,delegation)}}
+async function detail(u,id){const v=await access(pool,u,id,false,true);const supporting_images=await query(pool,'SELECT id,mime,filename FROM vehicle_images WHERE vehicle_id=$1 ORDER BY created_at',[id]);if(u.role==='admin'){const [count]=await query(pool,"SELECT count(*)::int AS n FROM findings WHERE vehicle_id=$1 AND kind='finding' AND reviewed_at IS NULL",[id]);v.pending_additional_work=count.n;const timeline=await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]);return {vehicle:v,supporting_images,timeline,work:[],assignments:[],findings:[],can_review_findings:false}}const work=await query(pool,'SELECT * FROM work_items WHERE vehicle_id=$1 ORDER BY id',[id]);const assignments=await query(pool,'SELECT a.*,e.name FROM assignments a JOIN employees e ON e.id=a.employee_id WHERE a.vehicle_id=$1 AND a.withdrawn_at IS NULL',[id]);const delegation=await reviewDelegation(pool);const findings=u.role==='quality'?[]:await query(pool,`SELECT f.*,e.name,(SELECT name FROM employees WHERE id=f.reviewed_by) AS reviewer_name,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'mime',a.mime,'filename',a.filename)) FROM attachments a WHERE a.finding_id=f.id),'[]') attachments FROM findings f JOIN employees e ON e.id=f.author_id WHERE f.vehicle_id=$1 ORDER BY f.created_at DESC`,[id]);v.pending_additional_work=findings.filter(f=>f.kind==='finding'&&!f.reviewed_at).length;const timeline=['advisor','manager'].includes(u.role)?await query(pool,'SELECT ev.*,e.name FROM vehicle_events ev JOIN employees e ON e.id=ev.actor_id WHERE ev.vehicle_id=$1 ORDER BY occurred_at',[id]):[];return {vehicle:v,supporting_images,work,assignments,findings,timeline,can_review_findings:canReviewAdditionalWork(u,delegation)}}
+function validImage(file){return file&&required(file.name,128)&&/^image\/(jpeg|png|webp)$/.test(file.mime)&&required(file.data,2_100_000)&&file.data.startsWith('data:'+file.mime+';base64,')&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(file.data)}
 async function createVehicle(u,b){allow(u,'advisor','manager');if(!/^SO\d{6}$/.test(b.order_number)||!Number.isInteger(Number(b.mileage))||Number(b.mileage)<0||!brands.includes(b.make)||!required(b.model,120)||!required(b.license,32)||!required(b.vin,32)||!Array.isArray(b.scope)||!b.scope.length||b.scope.length>100||b.scope.some(s=>!required(s,500)))fail(400,'INVALID_INPUT');
- return tx(async c=>{const [v]=await query(c,'INSERT INTO vehicles(order_number,mileage,make,model,license,vin,waiting,advisor_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[b.order_number,Number(b.mileage),b.make,b.model.trim(),b.license.trim(),b.vin.trim(),!!b.waiting,u.id]);for(const s of b.scope)await query(c,'INSERT INTO work_items(vehicle_id,description) VALUES($1,$2)',[v.id,s.trim()]);await event(c,u,v,'received',v.order_number,['leader','supervisor','manager']);return v})}
+ const images=b.supporting_images??[];if(!Array.isArray(images)||images.length>4||!images.every(validImage))fail(400,'INVALID_FILE');
+ return tx(async c=>{const [v]=await query(c,'INSERT INTO vehicles(order_number,mileage,make,model,license,vin,waiting,advisor_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[b.order_number,Number(b.mileage),b.make,b.model.trim(),b.license.trim(),b.vin.trim(),!!b.waiting,u.id]);for(const s of b.scope)await query(c,'INSERT INTO work_items(vehicle_id,description) VALUES($1,$2)',[v.id,s.trim()]);for(const file of images)await query(c,'INSERT INTO vehicle_images(vehicle_id,author_id,mime,filename,data) VALUES($1,$2,$3,$4,$5)',[v.id,u.id,file.mime,file.name,file.data]);await event(c,u,v,'received',v.order_number,['leader','supervisor','manager']);return v})}
 const transitions={
  received:{handover:['leader','supervisor','manager','workshop']},
  workshop:{assign:['leader','supervisor','manager','assigned']},
@@ -223,6 +235,18 @@ async function route(req){
  if(path==='/login'&&method==='POST')return respond(await login(req));
  const u=await auth(req);
  if(path==='/me')return respond(u);
+ if(path==='/push/key'&&method==='GET')return respond({publicKey:vapidPublic()});
+ if(path==='/push/subscribe'&&method==='POST'){
+  const b=await body(req);if(!validSubscription(b.subscription))fail(400,'INVALID_INPUT');if(!vapidPublic())fail(503,'PUSH_UNAVAILABLE');
+  const s=b.subscription,token=sha(req.headers.get('authorization').replace(/^Bearer /,''));
+  await query(pool,`INSERT INTO push_subscriptions(endpoint,employee_id,session_hash,p256dh,auth,lang) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(endpoint) DO UPDATE SET employee_id=EXCLUDED.employee_id,session_hash=EXCLUDED.session_hash,p256dh=EXCLUDED.p256dh,auth=EXCLUDED.auth,lang=EXCLUDED.lang,updated_at=now()`,[s.endpoint,u.id,token,s.keys.p256dh,s.keys.auth,b.lang==='ar'?'ar':'en']);
+  return respond({ok:true});
+ }
+ if(path==='/push/test'&&method==='POST'){
+  if(!u.notifications)fail(403,'FORBIDDEN');const b=await body(req);const [sub]=await query(pool,'SELECT * FROM push_subscriptions WHERE endpoint=$1 AND employee_id=$2 AND session_hash=$3',[b.endpoint,u.id,sha(req.headers.get('authorization').replace(/^Bearer /,''))]);
+  if(!sub)fail(404,'NOT_FOUND');const status=await sendPush(sub,{title:'WorkshopApp',body:sub.lang==='ar'?'إشعار تجريبي':'Test notification'});if(status<200||status>=300)fail(503,'PUSH_UNAVAILABLE');return respond({ok:true});
+ }
+
  if(path==='/logout'&&method==='POST'){await query(pool,'UPDATE sessions SET expires_at=now() WHERE token_hash=$1',[sha(req.headers.get('authorization').slice(7))]);return respond({ok:true})}
  if(path==='/preferences'&&method==='PATCH'){allow(u,'admin');const settings=notificationSettings(await body(req));await query(pool,'UPDATE employees SET notifications=$2,preferences=$3 WHERE id=$1',[u.id,settings.notifications,JSON.stringify(settings.preferences)]);return respond({ok:true})}
  const notificationTarget=path.match(/^\/employees\/([0-9a-f-]+)\/notifications$/);
@@ -242,6 +266,7 @@ async function route(req){
  m=path.match(/^\/vehicles\/([0-9a-f-]+)(?:\/(action|check|findings|stage-override))?$/);
  if(m){const [_,id,action]=m;if(method==='GET'&&!action)return respond(await detail(u,id));if(method==='POST'&&action==='action')return respond(await changeVehicle(u,id,await body(req)));if(method==='POST'&&action==='stage-override')return respond(await overrideStages(u,id,await body(req)));if(method==='POST'&&action==='check')return respond(await checkTask(u,id,await body(req)));if(method==='POST'&&action==='findings')return respond(await finding(u,id,await body(req)))}
  m=path.match(/^\/findings\/([0-9a-f-]+)\/accept$/);if(m&&method==='POST'){allow(u,'support');return respond(await tx(async c=>{const [f]=await query(c,"UPDATE findings SET status='accepted' WHERE id=$1 AND kind='support' AND status='open' RETURNING *",[m[1]]);if(!f)fail(404,'NOT_FOUND');const v=await access(c,u,f.vehicle_id,true);await event(c,u,v,'support_accepted','',['leader','manager']);return f}))}
+ m=path.match(/^\/vehicle-images\/([0-9a-f-]+)$/);if(m&&method==='GET'){const [f]=await query(pool,'SELECT * FROM vehicle_images WHERE id=$1',[m[1]]);if(!f)fail(404,'NOT_FOUND');await access(pool,u,f.vehicle_id,false,true);return respond({data:f.data,mime:f.mime,filename:f.filename})}
  m=path.match(/^\/attachments\/([0-9a-f-]+)$/);if(m&&method==='GET'){if(u.role==='quality')fail(403,'FORBIDDEN');const [f]=await query(pool,'SELECT a.*,f.vehicle_id FROM attachments a JOIN findings f ON f.id=a.finding_id WHERE a.id=$1',[m[1]]);if(!f)fail(404,'NOT_FOUND');await access(pool,u,f.vehicle_id);return respond({data:f.data,mime:f.mime,filename:f.filename})}
  if(path==='/notifications'&&method==='GET')return respond(await query(pool,"SELECT * FROM notifications WHERE employee_id=$1"+(u.role==='quality'?" AND event NOT IN ('finding','finding_reviewed','support','support_accepted')":"")+" ORDER BY created_at DESC LIMIT 200",[u.id]));
  if(path==='/notifications/read'&&method==='POST'){await query(pool,'UPDATE notifications SET read_at=now() WHERE employee_id=$1 AND read_at IS NULL',[u.id]);return respond({ok:true})}

@@ -31,5 +31,29 @@ export function OfflineBanner({lang}){
 }
 export function registerPwa(){
   if(!import.meta.env.PROD||!('serviceWorker' in navigator))return;
-  window.addEventListener('load',()=>navigator.serviceWorker.register(new URL('sw.js',document.baseURI),{scope:'./'}).catch(error=>console.warn('WorkshopApp service worker:',error)),{once:true});
+  const register=()=>navigator.serviceWorker.register(new URL('sw.js',document.baseURI),{scope:'./'}).catch(error=>console.warn('WorkshopApp service worker:',error));
+  if(document.readyState==='complete')register();else window.addEventListener('load',register,{once:true});
+}
+
+// Consent is device-level only. The server still applies administrator preferences.
+const pushSupported=()=>('serviceWorker' in navigator)&&('PushManager' in window)&&('Notification' in window);
+const keyBytes=key=>Uint8Array.from(atob(key.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-key.length%4)%4)),c=>c.charCodeAt(0));
+async function registerPush(api,lang,create=false){
+ if(!pushSupported()||Notification.permission!=='granted')return null;
+ const registration=await Promise.race([navigator.serviceWorker.ready,new Promise((_,reject)=>setTimeout(()=>reject(new Error('PUSH_UNAVAILABLE')),8000))]);
+ let subscription=await registration.pushManager.getSubscription();
+ if(!subscription&&create){const {publicKey}=await api('/push/key');if(!publicKey)throw new Error('PUSH_UNAVAILABLE');subscription=await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:keyBytes(publicKey)});}
+ if(subscription)await api('/push/subscribe','POST',{subscription:subscription.toJSON(),lang});
+ return subscription;
+}
+export function syncPush(api,lang){return registerPush(api,lang,false).catch(()=>null)}
+export function PushSettings({api,lang,t,user}){
+ const [state,S]=useState(''),[busy,B]=useState(false);
+ const available=pushSupported();
+ const enable=async()=>{B(true);S('');try{
+  const permission=await Notification.requestPermission();if(permission!=='granted'){S('pushDenied');return}
+  const subscription=await registerPush(api,lang,true);if(!subscription)throw new Error('PUSH_UNAVAILABLE');S('pushEnabled')
+ }catch{S('pushUnavailable')}finally{B(false)}};
+ const test=async()=>{B(true);S('');try{const sub=await registerPush(api,lang,false);if(!sub)throw new Error('PUSH_UNAVAILABLE');await api('/push/test','POST',{endpoint:sub.endpoint});S('pushTestSent')}catch{S('pushUnavailable')}finally{B(false)}};
+ return <section className="panel"><b>{t('deviceNotifications')}</b><small>{t('deviceNotificationsHelp')}</small>{available?<><button className="btn secondary" disabled={busy||!user.notifications} onClick={enable}>{t('enablePush')}</button><button className="btn secondary" disabled={busy||!user.notifications} onClick={test}>{t('testPush')}</button></>:<small>{t('pushInstall')}</small>}{!user.notifications&&<small>{t('pushAdminDisabled')}</small>}{state&&<small role="status">{t(state)}</small>}</section>
 }

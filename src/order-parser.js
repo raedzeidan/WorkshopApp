@@ -7,6 +7,13 @@ const vinRe=/\b[A-HJ-NPR-Z0-9]{17}\b/i;
 const makeRe=/\b(Audi|Volkswagen|Volk[s5]wagen|VW|Skoda|Škoda|Other)\b/i;
 const parseMake=v=>{if(!v)return '';if(/^audi$/i.test(v))return 'Audi';if(/^(vw|volk)/i.test(v))return 'Volkswagen';if(/koda/i.test(v))return 'Skoda';return 'Other'};
 const cleanModel=v=>compact(v).replace(/^['"‘’]+|['"‘’]+$/g,'').replace(/^(?:Audi|Volkswagen|VW|Škoda|Skoda)\s+/i,'').replace(/^(Q[2-8]|A[1-8]|S[1-8])(?=\d\.\d|\d{2}\b)/i,'$1 ').replace(/^(Q[2-8]|A[1-8]|S[1-8])\s*(\d)(\d)\b/i,'$1 $2.$3');
+// Audi's printed A6 can be read as AB or A G. Restrict substitutions to
+// a model prefix, never VIN, engine, or other brands.
+export function normalizeModel(value,make){
+ const original=cleanModel(value);
+ if(make!=='Audi')return original;
+ return original.replace(/^(?:AB|A[ ]?G|A[ ]?B)(?=\s|\d\.|$)/i,'A6').replace(/^(A6)(?=\d\.)/i,'$1 ');
+}
 export function parseOrder(raw){
  const text=norm(raw),lines=text.split('\n').map(compact).filter(Boolean);
  const find=(re)=>text.match(re)?.[1]?.trim()||'';
@@ -29,6 +36,7 @@ export function parseOrder(raw){
  const plateHeader=lines.findIndex(l=>/licen[cs]e|registration number|plate number/i.test(l)&&/\bVIN\b/i.test(l));
  if(plateHeader>=0){const row=lines.slice(plateHeader+1,plateHeader+4).find(l=>vinRe.test(l));if(row){const vin=row.match(vinRe);const before=row.slice(0,vin.index);result.license=before.match(/\b\d{1,3}\s*-\s*\d{3,7}\b/)?.[0]?.replace(/\s/g,'')||before.match(/\b[A-Z0-9]{1,4}\s+[0-9]{3,7}\b/i)?.[0]||'';}}
  if(!result.license){const plate=find(/(?:^|\n)\s*(?:licen[cs]e|registration|plate)(?:\s*(?:number|no\.?))?\s*[:=]?\s*(?:\n\s*)?(\d{1,3}\s*-\s*\d{3,7}|[A-Z0-9]{1,4}\s+[0-9]{3,7})\b/i);result.license=plate.replace(/\s*-\s*/g,'-');}
+ result.model=normalizeModel(result.model,result.make);
  result.scope=combineScopeRows(scopeRowsFromText(text));
  return result;
 }

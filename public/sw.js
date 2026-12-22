@@ -39,3 +39,18 @@ self.addEventListener('fetch', event => {
     return response;
   })());
 });
+
+self.addEventListener('push',event=>{
+ let data={title:'WorkshopApp',body:'New workshop notification'};
+ try{data={...data,...event.data.json()}}catch{}
+ event.waitUntil(self.registration.showNotification(data.title,{body:data.body,icon:assetUrl('icons/icon-192.png'),badge:assetUrl('icons/icon-192.png'),silent:false,data:{url:assetUrl('')}}));
+});
+self.addEventListener('notificationclick',event=>{
+ event.notification.close();
+ event.waitUntil((async()=>{
+  const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});
+  const existing=clients.find(c=>c.url.startsWith(ROOT.href));
+  if(existing){await existing.focus();existing.postMessage({type:'workshop-open-notifications'});}
+  else await self.clients.openWindow(assetUrl('')+'?notifications=1');
+ })());
+});

@@ -245,3 +245,31 @@ test('workshop managers can report additional work throughout the active workflo
  assert.match(endpoint,/allow\(u,'technician','leader','supervisor','manager','support'\)/);
  assert.match(endpoint,/await findingNotice\(c,u,v,'finding'/);
 });
+
+test('Audi A6 OCR confusion corrected only at Audi model prefix',async()=>{
+ const {parseOrder,normalizeModel}=await import('../src/order-parser.js');
+ assert.equal(normalizeModel('AB 1.8TFSI 140 (190) KW (HP)','Audi'),'A6 1.8TFSI 140 (190) KW (HP)');
+ assert.equal(normalizeModel('AB 1.8TFSI','Other'),'AB 1.8TFSI');
+ assert.equal(normalizeModel('Q5 AB','Audi'),'Q5 AB');
+ assert.equal(parseOrder('Make Model Description Mileage\nAudi AB 1.8TFSI 140 (190) KW (HP) 58,986').model,'A6 1.8TFSI 140 (190) KW (HP)');
+});
+test('web push subscription validation, encryption and VAPID signature',async()=>{
+ const {validSubscription,validPushEndpoint,encryptPush,authorization,vapidPublic}=await import('../server/push.mjs');
+ const {createECDH,randomBytes,createHmac,createDecipheriv,createPublicKey,verify}=await import('node:crypto');
+ const user=createECDH('prime256v1');user.generateKeys();
+ const auth=randomBytes(16),endpoint='https://web.push.apple.com/test';
+ const sub={endpoint,p256dh:user.getPublicKey().toString('base64url'),auth:auth.toString('base64url')};
+ assert.ok(validSubscription({endpoint,keys:{p256dh:sub.p256dh,auth:sub.auth}}));
+ assert.equal(validPushEndpoint('https://web.push.apple.com.evil.com/test'),false);
+ assert.equal(validPushEndpoint('https://127.0.0.1/test'),false);
+ const payload={title:'WorkshopApp',body:'Test'},encoded=encryptPush(sub,payload);
+ const salt=encoded.subarray(0,16),pub=encoded.subarray(21,86),ciphertext=encoded.subarray(86);
+ const h=(key,message)=>createHmac('sha256',key).update(message).digest(),x=(key,info,n)=>h(key,Buffer.concat([Buffer.from(info),Buffer.from([1])])).subarray(0,n);
+ const ikm=x(h(auth,user.computeSecret(pub)),Buffer.concat([Buffer.from('WebPush: info\0'),user.getPublicKey(),pub]),32),prk=h(salt,ikm);
+ const decipher=createDecipheriv('aes-128-gcm',x(prk,'Content-Encoding: aes128gcm\0',16),x(prk,'Content-Encoding: nonce\0',12));decipher.setAuthTag(ciphertext.subarray(-16));
+ const plain=Buffer.concat([decipher.update(ciphertext.subarray(0,-16)),decipher.final()]);assert.equal(plain.at(-1),2);assert.deepEqual(JSON.parse(plain.subarray(0,-1)),payload);
+ const e=createECDH('prime256v1');e.generateKeys();const privateKey=e.getPrivateKey().toString('base64url');
+ const header=authorization(endpoint,privateKey),jwt=header.match(/t=([^,]+)/)[1],parts=jwt.split('.'),p=Buffer.from(vapidPublic(privateKey),'base64url');
+ const key=createPublicKey({key:{kty:'EC',crv:'P-256',x:p.subarray(1,33).toString('base64url'),y:p.subarray(33).toString('base64url')},format:'jwk'});
+ assert.ok(verify('sha256',Buffer.from(parts.slice(0,2).join('.')),{key,dsaEncoding:'ieee-p1363'},Buffer.from(parts[2],'base64url')));
+});
